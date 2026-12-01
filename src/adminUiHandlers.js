@@ -29,10 +29,87 @@ import {
   fetchStoreAdminDetails,
   verifyStoreDocumentsAndRetailer,
   updateStoreJurisdiction,
+  fetchLotteryStates,
+  saveLotteryState,
   suspendStoreWithReason,
   reapproveSuspendedStore
 } from './adminStoreSync.js';
 import { normalizeLotteryJurisdiction } from './scel.js';
+
+// States & ticket formats managed in the admin "States & Formats" tab (server: /api/admin/lottery-states)
+let cachedLotteryStates = [
+  { code: 'GA', name: 'Georgia', bookDigits: 7, barcodeRule: 'GA', isActive: true },
+  { code: 'SC', name: 'South Carolina', bookDigits: 6, barcodeRule: 'SC', isActive: true }
+];
+
+function lotteryStateOptions(selectedCode) {
+  return cachedLotteryStates
+    .filter(st => st.isActive !== false || st.code === selectedCode)
+    .map(st => `<option value="${st.code}" ${st.code === selectedCode ? 'selected' : ''}>${st.name} (${st.code}) · ${st.bookDigits}-digit books</option>`)
+    .join('');
+}
+
+async function refreshLotteryStatesCache() {
+  try {
+    const data = await fetchLotteryStates();
+    if (data?.success && Array.isArray(data.states)) cachedLotteryStates = data.states;
+  } catch (_) { }
+  return cachedLotteryStates;
+}
+
+async function renderLotteryStatesPane() {
+  const list = document.getElementById('adminLotteryStatesList');
+  if (!list) return;
+  const states = await refreshLotteryStatesCache();
+  const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  list.innerHTML = `
+    <table class="admin-table" style="width:100%;">
+      <thead><tr><th>Code</th><th>State</th><th>Book number</th><th>Barcode reader</th><th>Sign-up</th><th></th></tr></thead>
+      <tbody>${states.map(st => `
+        <tr>
+          <td><strong>${esc(st.code)}</strong></td>
+          <td>${esc(st.name)}</td>
+          <td>${st.bookDigits} digits</td>
+          <td>${st.barcodeRule === 'SC' ? 'South Carolina style (6-digit pack + check digit)' : 'Georgia style (7-digit book)'}</td>
+          <td>${st.isActive !== false ? 'Shown' : 'Hidden'}</td>
+          <td><button type="button" class="btn-action-sm btn-info" data-edit-state="${esc(st.code)}">Edit</button></td>
+        </tr>`).join('')}
+      </tbody>
+    </table>`;
+  list.querySelectorAll('[data-edit-state]').forEach(btn => btn.addEventListener('click', () => {
+    const st = states.find(x => x.code === btn.dataset.editState);
+    if (!st) return;
+    document.getElementById('adminStateCodeInput').value = st.code;
+    document.getElementById('adminStateNameInput').value = st.name;
+    document.getElementById('adminStateDigitsSelect').value = String(st.bookDigits);
+    document.getElementById('adminStateRuleSelect').value = st.barcodeRule;
+    document.getElementById('adminStateActiveCheckbox').checked = st.isActive !== false;
+    document.getElementById('adminStateNameInput').focus();
+  }));
+}
+
+document.addEventListener('submit', async (e) => {
+  if (e.target?.id !== 'adminLotteryStateForm') return;
+  e.preventDefault();
+  const msg = document.getElementById('adminLotteryStateMsg');
+  const entry = {
+    code: document.getElementById('adminStateCodeInput').value.trim().toUpperCase(),
+    name: document.getElementById('adminStateNameInput').value.trim(),
+    bookDigits: Number(document.getElementById('adminStateDigitsSelect').value),
+    barcodeRule: document.getElementById('adminStateRuleSelect').value,
+    isActive: document.getElementById('adminStateActiveCheckbox').checked
+  };
+  const data = await saveLotteryState(entry).catch(() => ({ success: false, message: 'Could not reach the server.' }));
+  if (msg) {
+    msg.textContent = data?.success ? `Saved ${entry.name} (${entry.code}).` : (data?.message || 'Could not save this state.');
+    msg.style.color = data?.success ? '#10b981' : '#ef4444';
+  }
+  if (data?.success) {
+    e.target.reset();
+    renderLotteryStatesPane();
+  }
+});
+if (localStorage.getItem('lotto_admin_token')) refreshLotteryStatesCache();
 
 // ----------------------------------------------------------------------------
 // 1. STORE-SIDE: Manage Lottery Tickets View Controller
@@ -362,7 +439,8 @@ export function initAdminDashboardScreen({ showToast, sfx, showSellCounterView }
         catalog: 'paneAdminFeedback',
         requests: 'paneAdminFeedback',
         allocations: 'paneAdminFeedback',
-        audit: 'paneAdminAudit'
+        audit: 'paneAdminAudit',
+        states: 'paneAdminStates'
       };
 
       Object.entries(paneMap).forEach(([tabKey, paneId]) => {
@@ -382,6 +460,7 @@ export function initAdminDashboardScreen({ showToast, sfx, showSellCounterView }
       }
 
       renderActiveAdminPane();
+      if (activeAdminTab === 'states') renderLotteryStatesPane();
     });
   });
 
@@ -1822,8 +1901,7 @@ export function initAdminDashboardScreen({ showToast, sfx, showSellCounterView }
           <div style="flex:1;">
             <label class="admin-form-label" for="ctrlSelectJurisdiction">Active State Lottery Jurisdiction</label>
             <select id="ctrlSelectJurisdiction" class="admin-form-select">
-              <option value="GA" ${normalizeLotteryJurisdiction(s.lotteryJurisdiction) === 'GA' ? 'selected' : ''}>Georgia (GA)</option>
-              <option value="SC" ${normalizeLotteryJurisdiction(s.lotteryJurisdiction) === 'SC' ? 'selected' : ''}>South Carolina (SC)</option>
+              ${lotteryStateOptions(s.lotteryState || normalizeLotteryJurisdiction(s.lotteryJurisdiction))}
             </select>
           </div>
           <button type="button" id="btnCtrlSaveJurisdiction" class="btn-action-sm btn-approve" style="white-space:nowrap;">Save Jurisdiction</button>
@@ -1885,7 +1963,7 @@ export function initAdminDashboardScreen({ showToast, sfx, showSellCounterView }
         const res = await updateStoreJurisdiction(storeId, jurSt);
         if (res.success) {
           sfx.win?.();
-          showToast('✓ Store lottery jurisdiction updated.', 'success');
+          showToast(res.message || '✓ Store lottery state updated.', 'success');
           await syncAdminStateFromServer();
           renderActiveAdminPane();
           openStoreControlModal(storeId);

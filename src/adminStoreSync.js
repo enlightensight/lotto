@@ -839,6 +839,20 @@ export async function fetchPaymentGatewayConfig() {
     return res.json();
   }
 
+  export async function fetchLotteryStates() {
+    const res = await fetch('/api/admin/lottery-states', { headers: getAdminHeaders() });
+    return res.json();
+  }
+
+  export async function saveLotteryState(entry) {
+    const res = await fetch('/api/admin/lottery-states', {
+      method: 'POST',
+      headers: getAdminHeaders(),
+      body: JSON.stringify(entry)
+    });
+    return res.json();
+  }
+
   export async function updateStoreJurisdiction(storeId, lotteryJurisdiction) {
     const res = await fetch(`/api/admin/stores/${encodeURIComponent(storeId)}/jurisdiction`, {
       method: 'POST',

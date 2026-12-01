@@ -1691,8 +1691,19 @@ export function isPackNumberMatch(packA, packB) {
 /**
  * Format pack numbers to 6 digits for user-facing display (dropping any trailing check digit).
  */
+// How many digits the signed-in store's state prints in a book number (Georgia 7, South Carolina 6).
+// Set from the store's lottery format at sign-in and on each status check (main.js applyStoreLotteryFormat).
+let activeBookDigits = 6;
+export function setActiveBookDigits(n) { activeBookDigits = Number(n) === 7 ? 7 : 6; }
+export function getActiveBookDigits() { return activeBookDigits; }
+
 export function formatDisplayPackNumber(packOrItem, fallback = '') {
   if (!packOrItem) return fallback;
+  if (activeBookDigits === 7) {
+    const fullSrc = (typeof packOrItem === 'object') ? (packOrItem.packNumber || packOrItem.pack || '') : packOrItem;
+    const full = getFullPackNumber(fullSrc);
+    if (full) return full.padStart(7, '0');
+  }
   const raw = (typeof packOrItem === 'object')
     ? (packOrItem.basePackNumber || packOrItem.packNumber || packOrItem.pack || '')
     : packOrItem;

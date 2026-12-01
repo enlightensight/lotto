@@ -55,7 +55,8 @@ export default function SignUp() {
   const returnRef = params.get('checkout_id') || params.get('checkout_session_id'); // Polar / Stripe return
   const [gateway, setGateway] = useState(null);
   const [step, setStep] = useState(1);
-  const [form, setForm] = useState({ storeName: '', email: '', password: '' });
+  const [form, setForm] = useState({ storeName: '', email: '', password: '', lotteryState: '' });
+  const [lotteryStates, setLotteryStates] = useState([]);
   const [fieldErrors, setFieldErrors] = useState({});
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -71,6 +72,7 @@ export default function SignUp() {
 
   useEffect(() => {
     fetch('/api/purchase/config').then(r => r.json()).then(d => setGateway(d.gateway || 'none')).catch(() => setGateway('none'));
+    fetch('/api/lottery-states').then(r => r.json()).then(d => setLotteryStates(d.states || [])).catch(() => setLotteryStates([]));
   }, []);
 
   async function complete(ref) {
@@ -118,6 +120,7 @@ export default function SignUp() {
     if (form.storeName.trim().length < 2) fe.storeName = 'Enter your store name.';
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim())) fe.email = 'Enter a valid email address.';
     if (form.password.length < 8) fe.password = 'Use at least 8 characters.';
+    if (!form.lotteryState) fe.lotteryState = 'Choose the state your store sells lottery in.';
     setFieldErrors(fe);
     return Object.keys(fe).length === 0;
   }
@@ -132,7 +135,8 @@ export default function SignUp() {
       const { ok, data } = await postJson('/api/purchase/start', {
         storeName: form.storeName.trim(),
         email: form.email.trim(),
-        password: form.password
+        password: form.password,
+        lotteryState: form.lotteryState
       });
       if (!ok) {
         if (data.field) setFieldErrors({ [data.field]: data.message });
@@ -185,11 +189,22 @@ export default function SignUp() {
       {step === 1 && (
         <>
           <h1 className="auth-title">Create your store account</h1>
-          <p className="auth-sub">Three details, then payment. You'll use this email and password to sign in.</p>
+          <p className="auth-sub">Four details, then payment. You'll use this email and password to sign in.</p>
           {notice && <div className="form-feedback-box is-info" role="status">{notice}</div>}
           {error && <div className="form-feedback-box is-error" role="alert">{error}</div>}
           <form className="auth-form" onSubmit={onAccountSubmit} noValidate>
             <TextField id="su-store" label="Store name" value={form.storeName} onChange={set('storeName')} autoComplete="organization" placeholder="e.g. Quick Stop Food Mart" error={fieldErrors.storeName} autoFocus />
+            <div className={`form-group${fieldErrors.lotteryState ? ' has-error' : ''}`}>
+              <label htmlFor="su-state" className="form-label">Lottery state</label>
+              <select id="su-state" className="form-select" value={form.lotteryState} onChange={e => set('lotteryState')(e.target.value)}
+                aria-invalid={Boolean(fieldErrors.lotteryState)} aria-describedby={fieldErrors.lotteryState ? 'su-state-err' : 'su-state-hint'} required>
+                <option value="">Select your state…</option>
+                {lotteryStates.map(s => <option key={s.code} value={s.code}>{s.name}</option>)}
+              </select>
+              {fieldErrors.lotteryState
+                ? <span id="su-state-err" className="field-error-msg">{fieldErrors.lotteryState}</span>
+                : <span id="su-state-hint" className="field-hint">Sets how your ticket and book numbers are read, e.g. Georgia books have 7 digits.</span>}
+            </div>
             <TextField id="su-email" label="Email" type="email" value={form.email} onChange={set('email')} autoComplete="email" placeholder="owner@store.com" error={fieldErrors.email} />
             <PasswordField id="su-password" label="Password" value={form.password} onChange={set('password')} autoComplete="new-password" placeholder="At least 8 characters" error={fieldErrors.password} hint="At least 8 characters." />
             <button type="submit" className="btn btn-primary btn-block btn-lg" disabled={busy || gateway === null}>

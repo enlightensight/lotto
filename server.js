@@ -180,6 +180,11 @@ async function syncAdminStateFromDatabase(db) {
 
     // Sync stores (including separated compliance, subscription, suspension & tokenVersion columns)
     try {
+      const [stateRows] = await db.query('SELECT * FROM lottery_states').catch(() => [[]]);
+      stateRows.forEach(row => upsertLotteryStateInMemory(st, {
+        code: row.code, name: row.name, bookDigits: Number(row.book_digits), barcodeRule: row.barcode_rule, isActive: Boolean(row.is_active)
+      }));
+
       const [storeRows] = await db.query('SELECT * FROM stores');
       if (storeRows.length > 0) {
         storeRows.forEach(row => {
@@ -461,11 +466,20 @@ async function migrateCleanData(db) {
       ['reapproval_notes', 'TEXT NULL'],
       ['last_suspension_reason', 'TEXT NULL'],
       ['subscription_json', 'TEXT NULL'],
-      ['lottery_jurisdiction', "VARCHAR(10) NOT NULL DEFAULT 'GA'"]
+      ['lottery_jurisdiction', "VARCHAR(10) NOT NULL DEFAULT 'GA'"],
+      ['lottery_state', 'VARCHAR(10) NULL']
     ];
     for (const [col, def] of storeMigrations) {
       await ensureColumn(db, 'stores', col, def);
     }
+    await db.query(`CREATE TABLE IF NOT EXISTS lottery_states (
+      code VARCHAR(10) NOT NULL PRIMARY KEY,
+      name VARCHAR(60) NOT NULL,
+      book_digits TINYINT NOT NULL DEFAULT 7,
+      barcode_rule VARCHAR(4) NOT NULL DEFAULT 'GA',
+      is_active TINYINT(1) NOT NULL DEFAULT 1,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    )`);
 
     const appMigrations = [
       ['app_id', 'VARCHAR(80) NULL'],
@@ -2030,6 +2044,7 @@ function applyStoreDbRow(target, row) {
     } catch (_) { }
   }
   out.lotteryJurisdiction = normalizeLotteryJurisdiction(row.lottery_jurisdiction || out.lotteryJurisdiction);
+  out.lotteryState = row.lottery_state || out.lotteryState || out.lotteryJurisdiction;
   return normalizeStoreStatuses(out);
 }
 
@@ -2231,6 +2246,7 @@ function sanitizeStoreForAdmin(store, st = null) {
     safeStore.auditCount = (st.auditLogs || []).filter(l => l.targetId === store.storeId || l.storeId === store.storeId).length;
   }
   safeStore.lotteryJurisdiction = normalizeLotteryJurisdiction(store.lotteryJurisdiction);
+  safeStore.lotteryState = store.lotteryState || safeStore.lotteryJurisdiction;
   return safeStore;
 }
 
@@ -3054,6 +3070,7 @@ if (isMatch && !adminCandidates.some(c => (c.username || '').toLowerCase() === (
       };
 
       const jurisdiction = normalizeLotteryJurisdiction(storeRec?.lotteryJurisdiction);
+      const lotteryFormat = getStoreLotteryFormat(st, storeRec || { lotteryJurisdiction: jurisdiction });
 
       return res.json({
         success: true,
@@ -3070,6 +3087,7 @@ if (isMatch && !adminCandidates.some(c => (c.username || '').toLowerCase() === (
         storeAddress: storeRec?.address || '',
         retailerNumber: storeRec?.retailerNumber || '',
         lotteryJurisdiction: jurisdiction,
+        lotteryFormat,
         statuses,
         subscription: storeRec?.subscription || null,
         suspensionReason: '',
@@ -4092,6 +4110,10 @@ app.post('/api/purchase/start', async (req, res) => {
     if (password.length < 8) {
       return res.status(400).json({ success: false, field: 'password', message: 'Password must be at least 8 characters.' });
     }
+    const chosenState = resolveLotteryStateInput(getAdminState(), req.body?.lotteryState);
+    if (chosenState.error) {
+      return res.status(400).json({ success: false, field: 'lotteryState', message: 'Choose the state your store sells lottery in.' });
+    }
     if (storeEmailTaken(getAdminState(), normEmail)) {
       return res.status(409).json({ success: false, field: 'email', message: 'An account with this email already exists. Sign in instead.' });
     }
@@ -4163,7 +4185,7 @@ app.post('/api/purchase/start', async (req, res) => {
     const st = getAdminState();
     const cutoff = Date.now() - PENDING_SIGNUP_TTL_MS;
     st.pendingSignups = (st.pendingSignups || []).filter(p => p.normalizedEmail !== normEmail && new Date(p.createdAt).getTime() > cutoff);
-    st.pendingSignups.push({ paymentRef, storeName, email, normalizedEmail: normEmail, passwordHash: hashPassword(password), createdAt: new Date().toISOString() });
+    st.pendingSignups.push({ paymentRef, storeName, email, normalizedEmail: normEmail, passwordHash: hashPassword(password), lotteryState: chosenState.entry.code, createdAt: new Date().toISOString() });
     saveAdminState(st);
 
     res.json({ success: true, gateway, paymentRef, checkoutUrl, amountCents: LIFETIME_LICENSE.amountCents });
@@ -4239,6 +4261,8 @@ async function finalizeLifetimePurchase(paymentRef) {
 
   const nowIso = new Date().toISOString();
   const { storeName, email, normalizedEmail, passwordHash } = pending;
+  // Signups started before states existed have no lotteryState: they were Georgia
+  const stateEntry = resolveLotteryStateInput(st, pending.lotteryState || 'GA').entry || getLotteryStates(st)[0];
   const takenNames = new Set((st.storeUsers || []).map(u => String(u.username || '').toLowerCase()));
   const baseUser = email.split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '_').replace(/^_+|_+$/g, '') || 'owner';
   let username = baseUser;
@@ -4281,7 +4305,8 @@ async function finalizeLifetimePurchase(paymentRef) {
     documentStatus: 'APPROVED',
     retailerAuthStatus: 'VALID',
     softwareAccessStatus: 'ACTIVE',
-    lotteryJurisdiction: 'GA',
+    lotteryJurisdiction: stateEntry.barcodeRule,
+    lotteryState: stateEntry.code,
     subscription: subscriptionInfo,
     license,
     tokenVersion: 1,
@@ -4335,6 +4360,7 @@ async function finalizeLifetimePurchase(paymentRef) {
   await persistStoreComplianceToMySQL(newStore);
   if (isDbConnected && pool) {
     try {
+      await pool.query('UPDATE stores SET lottery_jurisdiction = ?, lottery_state = ? WHERE store_id = ?', [stateEntry.barcodeRule, stateEntry.code, storeId]);
       await pool.query(
         `INSERT INTO store_pos_state (store_id, state_data) VALUES (?, ?)
          ON DUPLICATE KEY UPDATE state_data = VALUES(state_data), updated_at = CURRENT_TIMESTAMP`,
@@ -4369,6 +4395,8 @@ async function finalizeLifetimePurchase(paymentRef) {
       storeId,
       storeName,
       licenseKey: license.key,
+      lotteryJurisdiction: stateEntry.barcodeRule,
+      lotteryFormat: { code: stateEntry.code, name: stateEntry.name, bookDigits: stateEntry.bookDigits, barcodeRule: stateEntry.barcodeRule },
       statuses,
       user: { id: userId, username, name: storeName, email, role: 'Owner', storeId, storeName, ...statuses }
     }
@@ -4563,6 +4591,7 @@ app.get('/api/store/account-status', requireStoreActive, (req, res) => {
     storeName: store.storeName,
     retailerNumber: store.retailerNumber,
     lotteryJurisdiction: normalizeLotteryJurisdiction(store.lotteryJurisdiction),
+    lotteryFormat: getStoreLotteryFormat(st, store),
     statuses: {
       subscriptionStatus: store.subscriptionStatus,
       documentStatus: store.documentStatus,
@@ -4873,6 +4902,91 @@ app.post('/api/admin/stores/:storeId/verify-documents', requireAdminRole, async 
 });
 
 // 14e-1b. Admin: Update Store Lottery Jurisdiction (Dedicated Isolated Endpoint)
+// ---------------------------------------------------------------------------
+// Lottery states & ticket formats (admin-managed). Each state picks how many digits a book number has
+// on screen (Georgia 7, South Carolina 6) and which barcode reader the POS uses (the GA or SC parser).
+// A store's lotteryState is the state code; lotteryJurisdiction stays the barcode reader (GA/SC).
+// ---------------------------------------------------------------------------
+const DEFAULT_LOTTERY_STATES = [
+  { code: 'GA', name: 'Georgia', bookDigits: 7, barcodeRule: 'GA', isActive: true },
+  { code: 'SC', name: 'South Carolina', bookDigits: 6, barcodeRule: 'SC', isActive: true }
+];
+
+function getLotteryStates(st) {
+  if (!Array.isArray(st.lotteryStates)) st.lotteryStates = [];
+  for (const def of DEFAULT_LOTTERY_STATES) {
+    if (!st.lotteryStates.some(s => s.code === def.code)) st.lotteryStates.push({ ...def });
+  }
+  return st.lotteryStates;
+}
+
+function upsertLotteryStateInMemory(st, entry) {
+  const list = getLotteryStates(st);
+  const idx = list.findIndex(s => s.code === entry.code);
+  if (idx >= 0) list[idx] = { ...list[idx], ...entry };
+  else list.push(entry);
+}
+
+function getStoreLotteryFormat(st, store) {
+  const list = getLotteryStates(st);
+  const rule = normalizeLotteryJurisdiction(store?.lotteryJurisdiction);
+  const entry = list.find(s => s.code === store?.lotteryState) || list.find(s => s.code === rule);
+  return { code: entry.code, name: entry.name, bookDigits: entry.bookDigits, barcodeRule: entry.barcodeRule };
+}
+
+// Returns { entry } or { error } for a state code coming from a request
+function resolveLotteryStateInput(st, raw) {
+  const code = String(raw || '').trim().toUpperCase();
+  const entry = getLotteryStates(st).find(s => s.code === code && s.isActive !== false);
+  return entry ? { entry } : { error: `Unknown or inactive lottery state: ${raw || '(none)'}` };
+}
+
+app.get('/api/lottery-states', (req, res) => {
+  const list = getLotteryStates(getAdminState()).filter(s => s.isActive !== false);
+  res.json({ success: true, states: list.map(({ code, name, bookDigits }) => ({ code, name, bookDigits })) });
+});
+
+app.get('/api/admin/lottery-states', requireAdminRole, (req, res) => {
+  res.json({ success: true, states: getLotteryStates(getAdminState()) });
+});
+
+app.post('/api/admin/lottery-states', requireAdminRole, async (req, res) => {
+  const b = req.body || {};
+  const code = String(b.code || '').trim().toUpperCase();
+  const name = String(b.name || '').trim();
+  const bookDigits = Number(b.bookDigits);
+  const barcodeRule = String(b.barcodeRule || '').trim().toUpperCase();
+  const isActive = b.isActive !== false;
+  if (!/^[A-Z]{2,5}$/.test(code)) return res.status(400).json({ success: false, field: 'code', message: 'State code must be 2–5 letters, e.g. FL.' });
+  if (name.length < 2 || name.length > 60) return res.status(400).json({ success: false, field: 'name', message: 'Enter the state name.' });
+  if (bookDigits !== 6 && bookDigits !== 7) return res.status(400).json({ success: false, field: 'bookDigits', message: 'Book number must be 6 or 7 digits.' });
+  if (barcodeRule !== 'GA' && barcodeRule !== 'SC') return res.status(400).json({ success: false, field: 'barcodeRule', message: 'Barcode reader must be GA or SC.' });
+
+  const st = getAdminState();
+  if (!isActive && (st.stores || []).some(s => (s.lotteryState || normalizeLotteryJurisdiction(s.lotteryJurisdiction)) === code)) {
+    return res.status(400).json({ success: false, message: `Stores still use ${code}. Move them to another state first.` });
+  }
+  const entry = { code, name, bookDigits, barcodeRule, isActive };
+  upsertLotteryStateInMemory(st, entry);
+  recordAuditEvent(st, {
+    adminUsername: req.adminSession?.username || 'admin', actorRole: 'ADMIN', actionType: 'LOTTERY_STATE_SAVED',
+    targetEntity: 'lottery_states', targetId: code, details: entry
+  });
+  saveAdminState(st);
+  if (isDbConnected && pool) {
+    try {
+      await pool.query(
+        `INSERT INTO lottery_states (code, name, book_digits, barcode_rule, is_active) VALUES (?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE name = VALUES(name), book_digits = VALUES(book_digits), barcode_rule = VALUES(barcode_rule), is_active = VALUES(is_active)`,
+        [code, name, bookDigits, barcodeRule, isActive ? 1 : 0]
+      );
+    } catch (dbErr) {
+      console.warn('MySQL lottery_states save warning:', dbErr.message);
+    }
+  }
+  res.json({ success: true, state: entry, states: getLotteryStates(st) });
+});
+
 app.post('/api/admin/stores/:storeId/jurisdiction', requireAdminRole, async (req, res) => {
   const { storeId } = req.params;
   const { lotteryJurisdiction } = req.body || {};
@@ -4884,13 +4998,16 @@ app.post('/api/admin/stores/:storeId/jurisdiction', requireAdminRole, async (req
     return res.status(400).json({ success: false, message: 'lotteryJurisdiction must be a string.' });
   }
 
-  const clean = lotteryJurisdiction.trim().toUpperCase();
-  if (clean !== 'GA' && clean !== 'SC' && clean !== 'SCEL') {
-    return res.status(400).json({ success: false, message: `Invalid lotteryJurisdiction: ${lotteryJurisdiction}. Supported values: GA, SC` });
-  }
-  const canonicalJur = (clean === 'SC' || clean === 'SCEL') ? 'SC' : 'GA';
-
   const st = getAdminState();
+  // Accepts any state from the admin's list (GA, SC, or one the admin added); SCEL is an alias for SC
+  const requested = lotteryJurisdiction.trim().toUpperCase() === 'SCEL' ? 'SC' : lotteryJurisdiction;
+  const resolved = resolveLotteryStateInput(st, requested);
+  if (resolved.error) {
+    return res.status(400).json({ success: false, message: `Invalid lotteryJurisdiction: ${lotteryJurisdiction}. Supported values: ${getLotteryStates(st).filter(s => s.isActive !== false).map(s => s.code).join(', ')}` });
+  }
+  const stateCode = resolved.entry.code;
+  const canonicalJur = resolved.entry.barcodeRule;
+
   const store = (st.stores || []).find(s => s.storeId === storeId);
   if (!store) {
     return res.status(404).json({ success: false, message: 'Store not found' });
@@ -4899,11 +5016,12 @@ app.post('/api/admin/stores/:storeId/jurisdiction', requireAdminRole, async (req
   const actor = req.adminSession?.username || req.body?.adminUsername || 'admin';
   const nowIso = new Date().toISOString();
   const oldJur = (store.lotteryJurisdiction && String(store.lotteryJurisdiction).toUpperCase() === 'SC') ? 'SC' : 'GA';
-  const changed = oldJur !== canonicalJur;
+  const oldState = store.lotteryState || oldJur;
+  const changed = oldJur !== canonicalJur || oldState !== stateCode;
 
   if (isDbConnected && pool) {
     try {
-      await pool.query('UPDATE stores SET lottery_jurisdiction = ? WHERE store_id = ?', [canonicalJur, storeId]);
+      await pool.query('UPDATE stores SET lottery_jurisdiction = ?, lottery_state = ? WHERE store_id = ?', [canonicalJur, stateCode, storeId]);
     } catch (dbErr) {
       console.error('MySQL update store jurisdiction error:', dbErr.message);
       return res.status(500).json({ success: false, message: 'Database error updating store jurisdiction: ' + dbErr.message });
@@ -4911,6 +5029,7 @@ app.post('/api/admin/stores/:storeId/jurisdiction', requireAdminRole, async (req
   }
 
   store.lotteryJurisdiction = canonicalJur;
+  store.lotteryState = stateCode;
   store.updatedAt = nowIso;
   normalizeStoreStatuses(store);
 
@@ -4922,7 +5041,7 @@ app.post('/api/admin/stores/:storeId/jurisdiction', requireAdminRole, async (req
       targetEntity: 'stores',
       targetId: storeId,
       storeId,
-      details: { previousJurisdiction: oldJur, lotteryJurisdiction: canonicalJur }
+      details: { previousJurisdiction: oldJur, lotteryJurisdiction: canonicalJur, previousState: oldState, lotteryState: stateCode }
     });
   }
 
@@ -4930,8 +5049,10 @@ app.post('/api/admin/stores/:storeId/jurisdiction', requireAdminRole, async (req
   res.json({
     success: true,
     lotteryJurisdiction: canonicalJur,
+    lotteryState: stateCode,
+    lotteryFormat: getStoreLotteryFormat(st, store),
     store: sanitizeStoreForAdmin(store, st),
-    message: `Store jurisdiction updated to ${canonicalJur === 'SC' ? 'South Carolina (SC)' : 'Georgia (GA)'}.`
+    message: `Store state updated to ${resolved.entry.name} (${stateCode}).`
   });
 });
 

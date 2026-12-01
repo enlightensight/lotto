@@ -4382,6 +4382,11 @@
           <span class="admin-tab-count" id="adminCountStoresBadge">0</span>
         </button>
 
+        <button type="button" class="admin-subnav-tab" data-admin-tab="states">
+          <span class="nav-icon">🗺️</span>
+          <span class="nav-label">States &amp; Formats</span>
+        </button>
+
         <div class="admin-nav-section-label">Support &amp; Feedback</div>
         <button type="button" class="admin-subnav-tab" data-admin-tab="feedback">
           <span class="nav-icon">💬</span>
@@ -4614,6 +4619,52 @@
         </div>
 
         <!-- 8. Admin Pane: Audit Trail -->
+        <div class="admin-tab-pane" id="paneAdminStates" style="display: none;">
+          <div class="admin-card-surface">
+            <div class="admin-card-header">
+              <div>
+                <h2>Lottery States &amp; Ticket Formats</h2>
+                <p style="margin: 4px 0 0; color: #94a3b8; font-size: 0.84rem;">Each state sets how many digits a book
+                  number has (Georgia 7, South Carolina 6) and how its barcodes are read. Stores pick their state at
+                  sign-up; change a store's state in Store Management.</p>
+              </div>
+            </div>
+            <div id="adminLotteryStatesList"></div>
+            <form id="adminLotteryStateForm" class="admin-review-section" style="margin-top: 16px;" novalidate>
+              <div class="admin-review-section-title">Add or edit a state</div>
+              <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; align-items: end;">
+                <div>
+                  <label class="admin-form-label" for="adminStateCodeInput">State code</label>
+                  <input id="adminStateCodeInput" class="admin-form-input" maxlength="5" placeholder="e.g. FL" required>
+                </div>
+                <div>
+                  <label class="admin-form-label" for="adminStateNameInput">State name</label>
+                  <input id="adminStateNameInput" class="admin-form-input" maxlength="60" placeholder="e.g. Florida" required>
+                </div>
+                <div>
+                  <label class="admin-form-label" for="adminStateDigitsSelect">Book number digits</label>
+                  <select id="adminStateDigitsSelect" class="admin-form-select">
+                    <option value="7">7 digits (e.g. 0018902)</option>
+                    <option value="6">6 digits (e.g. 045114)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="admin-form-label" for="adminStateRuleSelect">Barcode reader</label>
+                  <select id="adminStateRuleSelect" class="admin-form-select">
+                    <option value="GA">Georgia style</option>
+                    <option value="SC">South Carolina style</option>
+                  </select>
+                </div>
+                <label style="display: flex; gap: 8px; align-items: center; font-size: 0.85rem;">
+                  <input type="checkbox" id="adminStateActiveCheckbox" checked> Show at sign-up
+                </label>
+                <button type="submit" class="btn-action-sm btn-approve">Save state</button>
+              </div>
+              <p id="adminLotteryStateMsg" role="status" style="margin: 8px 0 0; font-size: 0.84rem;"></p>
+            </form>
+          </div>
+        </div>
+
         <div class="admin-tab-pane" id="paneAdminAudit" style="display: none;">
           <div class="admin-card-surface">
             <div class="admin-card-header">

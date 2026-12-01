@@ -2,7 +2,7 @@
 import './style.css';
 import './design-system.css';
 import './responsive.css';
-import { loadState, saveState, shouldUseServerState, resetToDefaults, resetToCleanState, getCleanEmptyState, SAMPLE_GAMES, findGameByBarcode, findGaCatalogGame, getStandardPackDetails, parseLotteryBarcode, normalizePackNumber, isPackNumberMatch, formatDisplayPackNumber, formatLotteryBarcode, computeLotterySeriesCode, inferPackDetailsFromCountdown, DEFAULT_STORES, getStoresList, saveStoresList, getCurrentStoreId, setCurrentStoreId, getStoreStorageKey, normalizeLotteryJurisdiction, getStoreJurisdiction, isScelGameNumber, isBoxActive, calculateSlotSoldTickets, calculateSlotRemainingTickets, calculateSoldOutRecordTickets, stripScannerPrefix } from './data.js';
+import { loadState, saveState, shouldUseServerState, setActiveBookDigits, getActiveBookDigits, resetToDefaults, resetToCleanState, getCleanEmptyState, SAMPLE_GAMES, findGameByBarcode, findGaCatalogGame, getStandardPackDetails, parseLotteryBarcode, normalizePackNumber, isPackNumberMatch, formatDisplayPackNumber, formatLotteryBarcode, computeLotterySeriesCode, inferPackDetailsFromCountdown, DEFAULT_STORES, getStoresList, saveStoresList, getCurrentStoreId, setCurrentStoreId, getStoreStorageKey, normalizeLotteryJurisdiction, getStoreJurisdiction, isScelGameNumber, isBoxActive, calculateSlotSoldTickets, calculateSlotRemainingTickets, calculateSoldOutRecordTickets, stripScannerPrefix } from './data.js';
 import { sfx, voice } from './audio.js';
 import { setupDayReportHandlers, openDayReportModal, printDayReport, populateDayReportDOM } from './dayReportRenderer.js';
 import { getDayReportData, getScreenDayReportData } from './dayReportData.js';
@@ -1654,6 +1654,21 @@ function setupModernMockupDialogs() {
 let _sidebarAutoCollapseInitialized = false;
 let _sidebarCollapseTimer = null;
 
+// Applies the signed-in store's lottery state format: how many digits book numbers show (GA 7, SC 6)
+// and which barcode reader scanning uses. Without a format from the server, falls back to the store's
+// saved reader (Georgia stores show 7 digits).
+function applyStoreLotteryFormat(fmt) {
+  const rule = fmt?.barcodeRule || state?.lotteryJurisdiction || 'GA';
+  const digits = fmt?.bookDigits || (rule === 'SC' ? 6 : 7);
+  const changed = getActiveBookDigits() !== Number(digits) || (state && fmt?.barcodeRule && state.lotteryJurisdiction !== fmt.barcodeRule);
+  setActiveBookDigits(digits);
+  if (state && fmt?.barcodeRule) state.lotteryJurisdiction = fmt.barcodeRule;
+  if (!changed) return;
+  if (typeof renderDispenserRack === 'function') renderDispenserRack();
+  if (typeof renderSlotsRibbon === 'function') renderSlotsRibbon();
+  if (typeof renderInventoryView === 'function') renderInventoryView();
+}
+
 function setupSidebarAutoCollapse() {
   if (_sidebarAutoCollapseInitialized) return;
   _sidebarAutoCollapseInitialized = true;
@@ -1842,6 +1857,11 @@ function initPOS() {
         sanitizeStatePacks(state);
         window.state = state;
         window.__state = state;
+      }
+      if (!isAdm) {
+        applyStoreLotteryFormat(parsedSess.lotteryFormat);
+        // Pick up a state the admin changed since this sign-in
+        setTimeout(() => window.refreshStoreComplianceStatus?.(), 1500);
       }
     }
   } catch (_) { }
@@ -15945,7 +15965,8 @@ function handleSetBoxForTicket(boxNumber, barcode, detectedGame, restorePack = n
           return;
         }
         if (res.ok && data?.success) {
-          const updatedSess = { ...activeSess, ...(data.statuses || {}) };
+          const updatedSess = { ...activeSess, ...(data.statuses || {}), ...(data.lotteryFormat ? { lotteryFormat: data.lotteryFormat, lotteryJurisdiction: data.lotteryJurisdiction } : {}) };
+          if (data.lotteryFormat) applyStoreLotteryFormat(data.lotteryFormat);
           const serialized = JSON.stringify(updatedSess);
           sessionStorage.setItem('lotto_session_user', serialized);
           if (localStorage.getItem('lotto_session_user')) localStorage.setItem('lotto_session_user', serialized);
