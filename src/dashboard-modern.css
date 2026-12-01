@@ -541,7 +541,9 @@
   line-height: 1.2 !important;
   box-shadow: 0 1px 3px rgba(37, 99, 235, 0.3) !important;
   transition: all 0.15s ease !important;
-  z-index: 5 !important;
+  position: relative !important;
+  pointer-events: auto !important;
+  z-index: 6 !important;
   display: inline-flex !important;
   align-items: center !important;
   justify-content: center !important;

@@ -499,9 +499,10 @@ export function adaptScelToLotteryBarcode(raw, customGames = []) {
   // Verify game existence against SCEL catalog or confirmed SC custom games (never invent price/packSize)
   const matchedGame = findScelGame(gameNumber)
     || (customGames || []).find(g => {
-      const jur = normalizeLotteryJurisdiction(g.jurisdiction);
+      if (!g) return false;
+      const jur = parseStrictJurisdictionCode(g.jurisdiction);
       const matchPrefix = g.barcodePrefix === gameNumber || g.gameNumber === gameNumber;
-      return matchPrefix && (!g.jurisdiction || jur === 'SC');
+      return matchPrefix && jur === 'SC';
     })
     || null;
 
@@ -660,4 +661,301 @@ export function resolveJurisdictionUpdate(existingJurisdiction, incomingJurisdic
   // Otherwise (omitted, null, empty, or unsupported invalid string), PRESERVE existing jurisdiction
   return (existingJurisdiction && String(existingJurisdiction).toUpperCase() === 'SC') ? 'SC' : 'GA';
 }
+
+// ============================================================================
+// STRICT STORE JURISDICTION RESOLUTION & SOUTH CAROLINA LOTTERY ENGINE
+// ============================================================================
+
+export const AUTHORITATIVE_STORE_JURISDICTIONS = Object.freeze({
+  store_amigo: 'GA',
+  store_anish: 'SC',
+  store_admin: 'GA'
+});
+
+/**
+ * Strictly validates a jurisdiction value without silently falling back to GA.
+ * Returns 'GA', 'SC', or null.
+ */
+export function parseStrictJurisdictionCode(val) {
+  if (typeof val !== 'string') return null;
+  const clean = val.trim().toUpperCase();
+  if (clean === 'SC' || clean === 'SCEL') return 'SC';
+  if (clean === 'GA') return 'GA';
+  return null;
+}
+
+/**
+ * Authoritatively resolves an authenticated store's lottery jurisdiction and format.
+ * Known stores (store_amigo -> GA, store_anish -> SC) always win over stale client/DB flags.
+ * Unknown or unmapped stores return { ok: false, code: 'STORE_JURISDICTION_UNCONFIGURED' }
+ * rather than guessing from retailer numbers, addresses, GPS, or defaulting to GA.
+ */
+export function resolveStrictStoreJurisdiction({ storeId = null, explicitJurisdiction = null, storesList = [] } = {}) {
+  const cleanSid = typeof storeId === 'string' ? storeId.trim() : '';
+
+  if (cleanSid && Object.prototype.hasOwnProperty.call(AUTHORITATIVE_STORE_JURISDICTIONS, cleanSid)) {
+    const jur = AUTHORITATIVE_STORE_JURISDICTIONS[cleanSid];
+    return {
+      ok: true,
+      storeId: cleanSid,
+      jurisdiction: jur,
+      stateCode: jur,
+      bookDigits: jur === 'SC' ? 6 : 7,
+      barcodeRule: jur,
+      source: 'AUTHORITATIVE_STORE_ID'
+    };
+  }
+
+  let resolvedJur = parseStrictJurisdictionCode(explicitJurisdiction);
+  let stateCode = null;
+  if (!resolvedJur && cleanSid && Array.isArray(storesList)) {
+    const found = storesList.find(s => s && (s.storeId === cleanSid || s.id === cleanSid));
+    if (found) {
+      resolvedJur = parseStrictJurisdictionCode(found.lotteryJurisdiction);
+      if (typeof found.lotteryState === 'string' && found.lotteryState.trim()) {
+        stateCode = found.lotteryState.trim().toUpperCase();
+      }
+    }
+  }
+
+  if (resolvedJur) {
+    return {
+      ok: true,
+      storeId: cleanSid || null,
+      jurisdiction: resolvedJur,
+      stateCode: stateCode || resolvedJur,
+      bookDigits: resolvedJur === 'SC' ? 6 : 7,
+      barcodeRule: resolvedJur,
+      source: 'STORE_RECORD'
+    };
+  }
+
+  return {
+    ok: false,
+    storeId: cleanSid || null,
+    jurisdiction: null,
+    stateCode: null,
+    bookDigits: null,
+    barcodeRule: null,
+    code: 'STORE_JURISDICTION_UNCONFIGURED',
+    error: `Store "${cleanSid || 'unknown'}" has no configured lottery jurisdiction (GA or SC). Contact an administrator before scanning or selling tickets.`
+  };
+}
+
+export function findSouthCarolinaCatalogGame(gameNumber, customGames = []) {
+  if (!gameNumber) return null;
+  const gStr = String(gameNumber).trim();
+  const custom = (customGames || []).find(g => {
+    if (!g || parseStrictJurisdictionCode(g.jurisdiction) !== 'SC') return false;
+    return g.barcodePrefix === gStr || g.gameNumber === gStr || String(g.id || '').replace(/[^0-9]/g, '') === gStr;
+  });
+  return custom || findScelGame(gStr) || null;
+}
+
+export function parseSouthCarolinaLotteryBarcode(raw, customGames = []) {
+  const scCustom = Array.isArray(customGames)
+    ? customGames.filter(g => g && parseStrictJurisdictionCode(g.jurisdiction) === 'SC')
+    : [];
+  const res = adaptScelToLotteryBarcode(raw, scCustom);
+  if (!res) {
+    return {
+      isValid: false,
+      jurisdiction: 'SC',
+      engine: 'SC',
+      isNonLotteryBarcode: true,
+      isRetailProduct: false,
+      error: 'Invalid or empty South Carolina lottery barcode',
+      raw
+    };
+  }
+  return { ...res, engine: 'SC', jurisdiction: 'SC' };
+}
+
+export function formatSouthCarolinaPackNumber(packOrItem, fallback = '') {
+  if (!packOrItem) return fallback;
+  const raw = (typeof packOrItem === 'object')
+    ? (packOrItem.basePackNumber || packOrItem.packNumber || packOrItem.pack || packOrItem.canonicalPack || '')
+    : packOrItem;
+  const s = String(raw || '').trim();
+  if (!s || s === '---' || s === '—') return s || fallback;
+  const four = s.match(/^\d{3,5}[-_/\s.:]+(\d{6})[-_/\s.:]+\d/);
+  if (four) return four[1];
+  const packCheck = s.match(/^#?(\d{6})[-_/\s.:]+\d{1,2}$/);
+  if (packCheck) return packCheck[1];
+  const digits = s.replace(/[^0-9]/g, '');
+  if (digits.length === 6) return digits;
+  if (digits.length >= 14) return digits.slice(4, 10);
+  if (/^\d{7}$/.test(digits)) return digits.slice(0, 6);
+  return s;
+}
+
+function extractScGameNumberFromStr(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const delim = s.match(/^[^0-9]*(\d{4})[-_/\s.:]+\d{6}(?:[-_/\s.:]|$)/);
+  if (delim) return delim[1];
+  const digits = s.replace(/[^0-9]/g, '');
+  if (digits.length >= 14) {
+    const clean = (digits.length >= 16 && digits.startsWith('00')) ? digits.slice(2) : digits;
+    return clean.slice(0, 4);
+  }
+  return '';
+}
+
+function extractScGameNumber(packOrItem, customGames = []) {
+  if (!packOrItem) return '';
+  if (typeof packOrItem === 'string') return extractScGameNumberFromStr(packOrItem);
+  if (typeof packOrItem !== 'object') return '';
+  const directPrefix = String(packOrItem.barcodePrefix || packOrItem.gameCode || '').replace(/\D/g, '');
+  if (/^\d{4}$/.test(directPrefix)) return directPrefix;
+  const gNum = String(packOrItem.gameNumber || '').replace(/\D/g, '');
+  if (/^\d{4}$/.test(gNum)) return gNum;
+  const gid = String(packOrItem.gameId || '').trim();
+  const gidMatch = gid.match(/^(?:scel_|sc_?|g)?(\d{4})$/i);
+  if (gidMatch) return gidMatch[1];
+  if (gid) {
+    const allCatalog = [
+      ...(Array.isArray(customGames) ? customGames.filter(g => g && parseStrictJurisdictionCode(g.jurisdiction) === 'SC') : []),
+      ...SCEL_GAMES
+    ];
+    const found = allCatalog.find(g => g && String(g.id) === gid);
+    if (found && /^\d{4}$/.test(String(found.barcodePrefix || found.gameNumber || ''))) {
+      return String(found.barcodePrefix || found.gameNumber);
+    }
+  }
+  const bcList = [
+    packOrItem.standardBarcode,
+    packOrItem.originalBarcode,
+    packOrItem.displayBarcode,
+    packOrItem.barcode,
+    packOrItem.pendingEndShiftParsed?.gameNumber ? `${packOrItem.pendingEndShiftParsed.gameNumber}-${packOrItem.pendingEndShiftParsed.basePackNumber || packOrItem.pendingEndShiftParsed.packNumber || ''}` : null,
+    Array.isArray(packOrItem.scannedBarcodes) && packOrItem.scannedBarcodes[0]
+      ? (typeof packOrItem.scannedBarcodes[0] === 'string' ? packOrItem.scannedBarcodes[0] : (packOrItem.scannedBarcodes[0].standardBarcode || packOrItem.scannedBarcodes[0].barcode))
+      : null
+  ];
+  for (const bc of bcList) {
+    const g = extractScGameNumberFromStr(bc);
+    if (g) return g;
+  }
+  return '';
+}
+
+function extractScCheckDigit(packOrItem, customGames = []) {
+  if (!packOrItem) return '';
+  if (typeof packOrItem === 'string') {
+    const s = packOrItem.trim();
+    const four = s.match(/^[^0-9]*\d{4}[-_/\s.:]+\d{6}[-_/\s.:]+(\d)(?:[-_/\s.:]|$)/);
+    if (four) return four[1];
+    const packCheck = s.match(/^#?\d{6}[-_/\s.:]+(\d)\s*$/);
+    if (packCheck) return packCheck[1];
+    const digits = s.replace(/[^0-9]/g, '');
+    if (digits.length >= 14) {
+      const parsed = parseSouthCarolinaLotteryBarcode(s, customGames);
+      if (parsed && parsed.checkDigit !== undefined && parsed.checkDigit !== null && /^\d$/.test(String(parsed.checkDigit).trim())) {
+        return String(parsed.checkDigit).trim();
+      }
+    }
+    return '';
+  }
+  if (typeof packOrItem !== 'object') return '';
+  const direct = packOrItem.checkDigit ?? packOrItem.checkCode ?? packOrItem.pendingEndShiftParsed?.checkDigit;
+  if (direct !== undefined && direct !== null && /^\d$/.test(String(direct).trim())) {
+    return String(direct).trim();
+  }
+  const combinedMatch = String(packOrItem.packCombined || '').trim().match(/^#?\d{6}[-_/\s.:]+(\d)/);
+  if (combinedMatch) return combinedMatch[1];
+  for (const bc of [packOrItem.displayBarcode, packOrItem.standardBarcode, packOrItem.originalBarcode, packOrItem.barcode]) {
+    const m = String(bc || '').trim().match(/^[^0-9]*\d{4}[-_/\s.:]+\d{6}[-_/\s.:]+(\d)(?:[-_/\s.:]|$)/);
+    if (m) return m[1];
+  }
+  return '';
+}
+
+/**
+ * Generates the canonical South Carolina physical pack identity without stripping leading zeros
+ * and without including ticket position digits.
+ */
+export function extractSouthCarolinaCanonicalPackIdentity(packOrItem, customGames = []) {
+  const empty = {
+    jurisdiction: 'SC',
+    gameNumber: '',
+    gameId: '',
+    canonicalPack: '',
+    checkDigit: '',
+    packCombined: '',
+    displayPack: '',
+    isComplete: false
+  };
+  if (!packOrItem) return empty;
+  if (typeof packOrItem === 'object' && parseStrictJurisdictionCode(packOrItem.jurisdiction) === 'GA') {
+    return { ...empty, jurisdiction: 'GA' };
+  }
+  const gameNumber = extractScGameNumber(packOrItem, customGames);
+  const gameId = (typeof packOrItem === 'object' && packOrItem.gameId) ? String(packOrItem.gameId).trim() : '';
+  const checkDigit = extractScCheckDigit(packOrItem, customGames);
+  const pack6 = formatSouthCarolinaPackNumber(packOrItem, '');
+  const rawPackStr = typeof packOrItem === 'string'
+    ? packOrItem.trim()
+    : String(packOrItem.basePackNumber || packOrItem.packNumber || packOrItem.pack || packOrItem.canonicalPack || '').trim();
+  const cleanDigits = /^\d{6}$/.test(pack6) ? pack6 : String(pack6 || '').replace(/[^0-9]/g, '');
+  const isComplete = /^\d{6}$/.test(cleanDigits);
+  const canonicalPack = isComplete ? cleanDigits : (cleanDigits || (pack6 && pack6 !== '---' ? pack6 : rawPackStr));
+  return {
+    jurisdiction: 'SC',
+    gameNumber,
+    gameId,
+    canonicalPack,
+    checkDigit,
+    packCombined: isComplete && checkDigit ? `${canonicalPack}-${checkDigit}` : canonicalPack,
+    displayPack: canonicalPack,
+    isComplete
+  };
+}
+
+export function extractSouthCarolinaPackNumber(parsed, rawBarcode = '', fallbackPack = '') {
+  if (parsed && parsed.jurisdiction === 'SC') {
+    const p = parsed.basePackNumber || parsed.packNumber;
+    if (p && /^\d{6}$/.test(String(p).trim())) return String(p).trim();
+  }
+  const s = String(rawBarcode || '').trim();
+  const four = s.match(/^\d{4}[-_/\s.:]+(\d{6})[-_/\s.:]+\d[-_/\s.:]+\d{3}/);
+  if (four) return four[1];
+  const digits = s.replace(/[^0-9]/g, '');
+  if (digits.length >= 14) return digits.slice(4, 10);
+  return formatSouthCarolinaPackNumber(fallbackPack, String(fallbackPack || '').trim());
+}
+
+export function matchSouthCarolinaPack(packA, packB, customGames = []) {
+  if (!packA || !packB) return false;
+  if (typeof packA === 'object' && parseStrictJurisdictionCode(packA.jurisdiction) === 'GA') return false;
+  if (typeof packB === 'object' && parseStrictJurisdictionCode(packB.jurisdiction) === 'GA') return false;
+  const idA = extractSouthCarolinaCanonicalPackIdentity(packA, customGames);
+  const idB = extractSouthCarolinaCanonicalPackIdentity(packB, customGames);
+  if (!idA.canonicalPack || !idB.canonicalPack) return false;
+  // Rule C: Different games with matching pack numbers never conflict
+  if (idA.gameNumber && idB.gameNumber && idA.gameNumber !== idB.gameNumber) return false;
+  if (idA.isComplete && idB.isComplete) {
+    if (idA.canonicalPack !== idB.canonicalPack) return false;
+    if (idA.checkDigit && idB.checkDigit && idA.checkDigit !== idB.checkDigit) return false;
+    return true;
+  }
+  if (idA.isComplete !== idB.isComplete) return false;
+  // Zero-preserving exact fallback only when neither carries full 6 digits
+  return idA.canonicalPack === idB.canonicalPack;
+}
+
+export const SOUTH_CAROLINA_LOTTERY_ENGINE = Object.freeze({
+  jurisdiction: 'SC',
+  name: 'South Carolina Education Lottery',
+  bookDigits: 6,
+  catalog: SCEL_GAMES,
+  parseBarcode: parseSouthCarolinaLotteryBarcode,
+  findGame: findSouthCarolinaCatalogGame,
+  formatPackNumber: formatSouthCarolinaPackNumber,
+  extractPackNumber: extractSouthCarolinaPackNumber,
+  getCanonicalIdentity: extractSouthCarolinaCanonicalPackIdentity,
+  matchPack: matchSouthCarolinaPack,
+  computeCheckDigit: computeScCheckDigit
+});
+
 

@@ -3,7 +3,8 @@
 // Exact Match to User-Provided Reference Designs
 // =============================================================
 
-import { toTitleCaseGameName, calculateSlotSoldTickets, calculateSoldOutRecordTickets, isBoxActive } from './data.js';
+import { toTitleCaseGameName, calculateSlotSoldTickets, calculateSoldOutRecordTickets, isBoxActive, isBoxSoldOut, isStrictPackCollision } from './data.js';
+import { deduplicateSoldOutRecords, isTrueSoldOutRecord } from './lotteryEngine.js';
 import { sfx } from './audio.js';
 
 // Default reference data matching Image 1
@@ -85,16 +86,23 @@ export function openDaySettlementModal(state, onFullReport = null, onCloseDay = 
       d.getMonth() === nowDate.getMonth() &&
       d.getDate() === nowDate.getDate();
   };
-  const todaySoldOuts = [];
+  const todaySoldOutsRaw = [];
   if (isDailyMode) {
     (state?.shiftHistory || [])
       .filter(h => isSameToday(h.endedAt || h.startedAt))
-      .forEach(h => (h.soldOutSnapshot || []).forEach(so => todaySoldOuts.push(so)));
+      .forEach(h => (h.soldOutSnapshot || []).forEach(so => todaySoldOutsRaw.push(so)));
   }
-  (state?.soldOutThisShift || []).forEach(so => todaySoldOuts.push(so));
+  (state?.soldOutThisShift || []).forEach(so => todaySoldOutsRaw.push(so));
+  const engineCtx = {
+    customGames: state?.customGames,
+    jurisdiction: state?.lotteryJurisdiction,
+    storeId: state?.storeId,
+    storesList: state?.storesList || []
+  };
+  const todaySoldOuts = deduplicateSoldOutRecords(todaySoldOutsRaw, { includeReturns: false, ...engineCtx });
   todaySoldOuts.forEach(sp => {
     const sold = calculateSoldOutRecordTickets(sp);
-    if (sold <= 0) return;
+    if (sold <= 0 && !isTrueSoldOutRecord(sp)) return;
     const price = Number(sp.price) || 1;
     const amt = sp.salesAmount !== undefined ? Number(sp.salesAmount) : (sold * price);
     const start = sp.startTicket !== undefined ? sp.startTicket : 0;
@@ -104,6 +112,32 @@ export function openDaySettlementModal(state, onFullReport = null, onCloseDay = 
     gamesToRender.push({
       box: sp.boxNumber || '-',
       name: toTitleCaseGameName(sp.gameName),
+      isSoldOut: true,
+      price,
+      start: String(start).padStart(3, '0'),
+      close: String(close).padStart(3, '0'),
+      sold,
+      amount: amt
+    });
+  });
+
+  (state?.slots || []).forEach(s => {
+    if (!isBoxSoldOut(s) || s.carriedOverSoldOut) return;
+    const alreadyInList = todaySoldOuts.some(sp =>
+      Number(sp.boxNumber) === Number(s.boxNumber) &&
+      isStrictPackCollision(sp, s, state?.customGames, s.jurisdiction || state?.lotteryJurisdiction || null)
+    );
+    if (alreadyInList) return;
+    const sold = s.ticketsSold !== undefined ? Number(s.ticketsSold) : calculateSlotSoldTickets(s);
+    const price = Number(s.price) || 1;
+    const amt = sold * price;
+    const start = s.startTicket !== undefined ? s.startTicket : 0;
+    const close = s.currentTicket !== undefined ? s.currentTicket : 0;
+    totalTickets += sold;
+    totalSales += amt;
+    gamesToRender.push({
+      box: s.boxNumber || '-',
+      name: toTitleCaseGameName(s.gameName),
       isSoldOut: true,
       price,
       start: String(start).padStart(3, '0'),
@@ -219,14 +253,16 @@ export function openDaySettlementModal(state, onFullReport = null, onCloseDay = 
   const emailBtn = document.getElementById('btnDsEmail');
   emailBtn?.addEventListener('click', () => {
     sfx.keypad();
-    const email = prompt('Enter manager email address to send settlement report:', 'amigofoodmart2300@gmail.com');
+    const isAmigo = (state?.storeId || 'store_amigo') === 'store_amigo';
+    const configuredEmail = state?.settingsReportEmails?.[0] || state?.reportEmail || (isAmigo ? 'amigofoodmart2300@gmail.com' : '');
+    const email = prompt('Enter manager email address to send settlement report:', configuredEmail);
     if (email) {
       fetch('/api/reports/send-email', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          storeId: state?.storeId || 'store_amigo',
-          storeName: state?.storeName || 'AMIGO FOOD MART',
+          storeId: state?.storeId || '',
+          storeName: state?.storeName || '',
           reportType: 'DAY_SETTLEMENT_REPORT',
           reportDate: new Date().toISOString(),
           targetEmail: email

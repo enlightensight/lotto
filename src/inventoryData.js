@@ -1,6 +1,7 @@
 // Inventory & Audit Screen Data Model & Reconciler
 // Matches LottoTrack Reference UI Specification
-import { calculateSlotRemainingTickets, calculateSlotSoldTickets, isBoxActive, isPackNumberMatch, getStandardPackDetails, formatDisplayPackNumber } from './data.js';
+import { calculateSlotRemainingTickets, calculateSlotSoldTickets, isBoxActive, isBoxEmpty, isBoxPendingActivation, isBoxSoldOut, isPackNumberMatch, isStrictPackCollision, getStandardPackDetails, formatDisplayPackNumber } from './data.js';
+import { resolveStoreLotteryEngine, matchStoreLotteryPack, formatStorePackNumber, deduplicateSoldOutRecords, isTrueSoldOutRecord } from './lotteryEngine.js';
 
 export const REFERENCE_INVENTORY_ITEMS = [
   {
@@ -447,16 +448,28 @@ export function getInventoryScreenData(state, activeTab = 'in_stock', searchQuer
   const query = (searchQuery || '').trim().toLowerCase();
   const totalSlotsCount = 65;
   const isAmigo = (!state?.storeId || state?.storeId === 'store_amigo');
+  const engineResolution = resolveStoreLotteryEngine({
+    storeId: state?.storeId || null,
+    jurisdiction: state?.lotteryJurisdiction || null
+  });
+  const activeEngineJur = engineResolution.ok ? engineResolution.jurisdiction : (state?.lotteryJurisdiction || null);
 
-  // 1. In Stock Items (unified real state: inStockInventory + any legacy state.inventory not yet migrated)
-  let inStockItems = [];
-  if (Array.isArray(state?.inStockInventory)) {
-    inStockItems = JSON.parse(JSON.stringify(state.inStockInventory));
-  }
+  // 1. In Stock Items (unified real state: unassigned Safe packs in inStockInventory + any legacy state.inventory not yet staged/active)
+  const rawInStock = Array.isArray(state?.inStockInventory) ? state.inStockInventory : [];
+  let inStockItems = JSON.parse(JSON.stringify(rawInStock)).filter(p =>
+    p && (p.boxNumber === undefined || p.boxNumber === null || p.boxNumber === '') &&
+    p.status !== 'DEPLETED' && p.status !== 'SOLD_OUT'
+  );
   if (Array.isArray(state?.inventory)) {
     state.inventory.forEach(p => {
       if (!p || !p.packNumber) return;
-      if (inStockItems.some(x => x && x.packNumber && isPackNumberMatch(x.packNumber, p.packNumber))) return;
+      if (p.boxNumber !== undefined && p.boxNumber !== null && p.boxNumber !== '') return;
+      if (p.status === 'DEPLETED' || p.status === 'SOLD_OUT') return;
+      // Exclude if already tracked in inStockInventory (including staged packs awaiting activation in a box)
+      const isAlreadyTracked = engineResolution.ok
+        ? rawInStock.some(x => x && x.packNumber && matchStoreLotteryPack(x, p, state?.customGames, activeEngineJur, state?.storeId))
+        : rawInStock.some(x => x && x.packNumber && isStrictPackCollision(x, p, state?.customGames, null));
+      if (isAlreadyTracked) return;
       const sz = Number(p.packSize) || getStandardPackDetails(p.price || 1).packSize;
       inStockItems.push({
         ...JSON.parse(JSON.stringify(p)),
@@ -495,10 +508,10 @@ export function getInventoryScreenData(state, activeTab = 'in_stock', searchQuer
     inStockItems.push(...pendingItems);
   }
 
-  // 2. Active Items on the Rack (from state.slots or reference for store_amigo)
+  // 2. Active & Pending Items on the Rack (exclude SOLD_OUT mistakenly left ACTIVE)
   let activeItems = [];
   const liveSlots = (state && Array.isArray(state.slots))
-    ? state.slots.filter(s => s && s.status === 'ACTIVE' && s.packNumber)
+    ? state.slots.filter(s => s && (isBoxActive(s) || isBoxPendingActivation(s)))
     : [];
 
   if (liveSlots.length > 0) {
@@ -533,12 +546,19 @@ export function getInventoryScreenData(state, activeTab = 'in_stock', searchQuer
   }
   activeItems.sort((a, b) => (Number(a.boxNumber) || 0) - (Number(b.boxNumber) || 0));
 
-  // 3. Completed Items (strictly real, zero mock leakage)
+  // 3. Completed Items (strictly real, deduplicated, zero mock leakage)
   let completedItems = [];
-  if (state?.soldOutThisShift && state.soldOutThisShift.length > 0) {
-    state.soldOutThisShift.forEach((so, idx) => {
+  const dedupSoldOuts = deduplicateSoldOutRecords(state?.soldOutThisShift || [], {
+    customGames: state?.customGames || [],
+    jurisdiction: activeEngineJur,
+    storeId: state?.storeId || null,
+    includeReturns: true
+  });
+  if (dedupSoldOuts.length > 0) {
+    dedupSoldOuts.forEach((so, idx) => {
       const unitPrice = Number(so.price ?? 0);
       const sz = Number(so.packSize) || getStandardPackDetails(unitPrice || 1).packSize;
+      const isRet = Boolean(so.isReturned || so.isPartialTakeOut || so.isDiscontinued || so.isDamaged);
       completedItems.push({
         id: `comp_live_${idx}`,
         gameName: so.gameName || 'Scratch-off',
@@ -547,15 +567,36 @@ export function getInventoryScreenData(state, activeTab = 'in_stock', searchQuer
         price: unitPrice,
         packSize: `${sz} tickets`,
         packSizeNum: sz,
-        status: so.isReturned ? 'REMOVED' : 'COMPLETED',
-        statusLabel: so.isReturned ? 'Returned' : 'Completed',
-        statusBadgeClass: so.isReturned ? 'badge-removed' : 'badge-completed',
+        status: isRet ? 'REMOVED' : 'COMPLETED',
+        statusLabel: so.isReturned ? 'Returned' : (isRet ? 'Removed' : 'Completed'),
+        statusBadgeClass: isRet ? 'badge-removed' : 'badge-completed',
         boxNumber: so.boxNumber || null,
         position: String(so.closeTicket ?? sz).padStart(3, '0'),
         receivedDate: so.soldAt || 'Today'
       });
     });
   }
+  (state?.slots || []).forEach(s => {
+    if (isBoxSoldOut(s) && !completedItems.some(c => Number(c.boxNumber) === Number(s.boxNumber) && (engineResolution.ok ? matchStoreLotteryPack(c, s, state?.customGames, activeEngineJur, state?.storeId) : isStrictPackCollision(c, s, state?.customGames, null)))) {
+      const unitPrice = Number(s.price ?? 0);
+      const sz = Number(s.packSize) || getStandardPackDetails(unitPrice || 1).packSize;
+      completedItems.push({
+        id: `comp_slot_${s.boxNumber}`,
+        gameName: s.gameName || 'Scratch-off',
+        gameNumber: (s.gameCode || s.barcodePrefix || s.gameNumber) ? `Game ${s.gameCode || s.barcodePrefix || s.gameNumber}` : '—',
+        packNumber: String(s.packNumber),
+        price: unitPrice,
+        packSize: `${sz} tickets`,
+        packSizeNum: sz,
+        status: 'COMPLETED',
+        statusLabel: 'Sold Out',
+        statusBadgeClass: 'badge-completed',
+        boxNumber: s.boxNumber || null,
+        position: String(s.currentTicket ?? sz).padStart(3, '0'),
+        receivedDate: s.activatedDateStr || 'Today'
+      });
+    }
+  });
 
   // 4. Removed Items (strictly real, zero mock leakage)
   let removedItems = [];
@@ -598,7 +639,7 @@ export function getInventoryScreenData(state, activeTab = 'in_stock', searchQuer
       (item.gameName && item.gameName.toLowerCase().includes(query)) ||
       (item.gameNumber && item.gameNumber.toLowerCase().includes(query)) ||
       (item.packNumber && String(item.packNumber).toLowerCase().includes(query)) ||
-      (formatDisplayPackNumber(item).toLowerCase().includes(query)) ||
+      (formatStorePackNumber(item, '', activeEngineJur, state?.storeId).toLowerCase().includes(query)) ||
       (item.boxNumber && String(item.boxNumber).toLowerCase().includes(query)) ||
       (item.statusLabel && item.statusLabel.toLowerCase().includes(query)) ||
       (item.position && String(item.position).toLowerCase().includes(query)) ||
@@ -626,13 +667,14 @@ export function getInventoryScreenData(state, activeTab = 'in_stock', searchQuer
   else if (normalizedTab === 'removed') currentItems = filteredRemoved;
   else if (normalizedTab === 'all') currentItems = filteredAll;
 
-  // Real data only: never substitute demo Amigo counts or revenue when actual inventory is zero
+  // Real data only: never count SOLD_OUT or PENDING_ACTIVATION boxes as empty
   const safeItems = inStockItems;
-  const soldOutItems = completedItems;
+  const soldOutItems = completedItems.filter(c => c.status !== 'REMOVED');
   let emptyBoxes = [];
-  const activeBoxSet = new Set(activeItems.filter(r => r.status === 'ACTIVE').map(r => r.boxNumber));
+  const slotByBoxNum = new Map((state?.slots || []).map(s => [Number(s.boxNumber), s]));
   for (let b = 1; b <= totalSlotsCount; b++) {
-    if (!activeBoxSet.has(b)) {
+    const slot = slotByBoxNum.get(b);
+    if (isBoxEmpty(slot)) {
       emptyBoxes.push({ box: b, status: 'EMPTY', label: `Box ${b} is empty` });
     }
   }

@@ -3,8 +3,46 @@ import { syncPOSStateToDB, clearPOSStateOnDB } from './dbSync.js';
 
 const STORAGE_KEY = 'lotto_track_pos_data_v3';
 
-import { normalizeLotteryJurisdiction, resolveJurisdictionUpdate, adaptScelToLotteryBarcode, findScelGame, isScelGameNumber, computeScCheckDigit, SCEL_GAMES, stripScannerPrefix, stripLeadingZeroPadding, disambiguateContinuousLayout } from './scel.js';
-export { normalizeLotteryJurisdiction, resolveJurisdictionUpdate, adaptScelToLotteryBarcode, isScelGameNumber, computeScCheckDigit, stripScannerPrefix };
+import {
+  normalizeLotteryJurisdiction,
+  resolveJurisdictionUpdate,
+  AUTHORITATIVE_STORE_JURISDICTIONS,
+  parseStrictJurisdictionCode,
+  resolveStrictStoreJurisdiction,
+  adaptScelToLotteryBarcode,
+  findScelGame,
+  isScelGameNumber,
+  computeScCheckDigit,
+  SCEL_GAMES,
+  findSouthCarolinaCatalogGame,
+  parseSouthCarolinaLotteryBarcode,
+  formatSouthCarolinaPackNumber,
+  extractSouthCarolinaPackNumber,
+  extractSouthCarolinaCanonicalPackIdentity,
+  matchSouthCarolinaPack,
+  SOUTH_CAROLINA_LOTTERY_ENGINE,
+  stripScannerPrefix,
+  stripLeadingZeroPadding,
+  disambiguateContinuousLayout
+} from './scel.js';
+export {
+  normalizeLotteryJurisdiction,
+  resolveJurisdictionUpdate,
+  AUTHORITATIVE_STORE_JURISDICTIONS,
+  parseStrictJurisdictionCode,
+  resolveStrictStoreJurisdiction,
+  adaptScelToLotteryBarcode,
+  isScelGameNumber,
+  computeScCheckDigit,
+  findSouthCarolinaCatalogGame,
+  parseSouthCarolinaLotteryBarcode,
+  formatSouthCarolinaPackNumber,
+  extractSouthCarolinaPackNumber,
+  extractSouthCarolinaCanonicalPackIdentity,
+  matchSouthCarolinaPack,
+  SOUTH_CAROLINA_LOTTERY_ENGINE,
+  stripScannerPrefix
+};
 
 export const DEFAULT_STORES = [
   {
@@ -40,20 +78,19 @@ export const DEFAULT_STORES = [
   {
     id: 'store_anish',
     name: 'ANISH STORE',
-    address: 'Georgia, USA',
-    retailerNumber: 'GA-ANISH01',
+    address: 'South Carolina, USA',
+    retailerNumber: 'SC-ANISH01',
     phone: '(478) 555-0199',
     totalBoxes: 65,
     status: 'ACTIVE',
-    lotteryJurisdiction: 'GA'
+    lotteryJurisdiction: 'SC'
   }
 ];
 
 export function getStoreJurisdiction(storeId = null) {
   const sid = storeId || getCurrentStoreId();
   const stores = getStoresList();
-  const store = (stores || []).find(s => s.id === sid);
-  return normalizeLotteryJurisdiction(store?.lotteryJurisdiction);
+  return resolveStrictStoreJurisdiction({ storeId: sid, storesList: stores }).jurisdiction;
 }
 
 export function getStoresList() {
@@ -64,8 +101,14 @@ export function getStoresList() {
       if (Array.isArray(parsed) && parsed.length > 0) {
         let changed = false;
         DEFAULT_STORES.forEach(ds => {
-          if (!parsed.some(s => s.id === ds.id)) {
+          const existing = parsed.find(s => s && s.id === ds.id);
+          if (!existing) {
             parsed.push(ds);
+            changed = true;
+          } else if ((ds.id === 'store_anish' || ds.id === 'store_amigo') && existing.lotteryJurisdiction !== ds.lotteryJurisdiction) {
+            existing.lotteryJurisdiction = ds.lotteryJurisdiction;
+            if (ds.id === 'store_anish' && existing.address === 'Georgia, USA') existing.address = ds.address;
+            if (ds.id === 'store_anish' && existing.retailerNumber === 'GA-ANISH01') existing.retailerNumber = ds.retailerNumber;
             changed = true;
           }
         });
@@ -121,7 +164,9 @@ export function getSavedPackJurisdiction(packNumber, gameNumber = null) {
       for (const list of sources) {
         const found = list.find(item => {
           const pk = item && (item.packNumber || item.pack);
-          return pk && isPackNumberMatch(pk, cleanP) && slotMatchesGame(item);
+          if (!pk) return false;
+          const candidatePack = recoverSevenDigitPackFromSlot(item, [], item.jurisdiction || 'GA') || pk;
+          return isPackNumberMatch(candidatePack, cleanP, { strictLegacy: true }) && slotMatchesGame(item);
         });
         if (found && found.jurisdiction) {
           return normalizeLotteryJurisdiction(found.jurisdiction);
@@ -135,6 +180,52 @@ export function getSavedPackJurisdiction(packNumber, gameNumber = null) {
 const GA_SUPPLEMENTAL_GAMES = [
   { id: 'g1688', name: 'LUCKY 7S', price: 5, bookValue: 300, packSize: 60, barcodePrefix: '1688' }
 ];
+
+const SCEL_ONLY_GAME_NUMBERS = new Set(['1670', '1678', '1690']);
+
+function buildWrongJurisdictionReject(raw, expectedJur, detectedJur, gameNumber = null) {
+  const expectedLabel = expectedJur === 'SC' ? 'South Carolina' : 'Georgia';
+  const detectedLabel = detectedJur === 'SC' ? 'South Carolina' : 'Georgia';
+  return {
+    isValid: false,
+    isNonLotteryBarcode: true,
+    isRetailProduct: false,
+    wrongJurisdiction: true,
+    expectedJurisdiction: expectedJur,
+    detectedJurisdiction: detectedJur,
+    gameNumber: gameNumber || null,
+    error: `Invalid Ticket: ${detectedLabel} ${gameNumber ? `game #${gameNumber}` : 'barcode'} is not valid for a ${expectedLabel} store.`,
+    raw
+  };
+}
+
+export function findGeorgiaCatalogGameStrict(gameNumber, customGames = []) {
+  if (!gameNumber) return null;
+  const gStr = String(gameNumber).trim();
+  const scNum = isScelGameNumber(gStr);
+  const custom = (customGames || []).find(g => {
+    if (!g) return false;
+    const j = parseStrictJurisdictionCode(g.jurisdiction);
+    if (j === 'SC') return false;
+    // SCEL-catalog game numbers are never Georgia games: no custom entry
+    // (jurisdiction-less or GA-tagged) may reclassify a South Carolina game.
+    if (scNum) return false;
+    return g.barcodePrefix === gStr || g.gameNumber === gStr || String(g.id || '').replace(/[^0-9]/g, '') === gStr;
+  });
+  if (custom) return custom;
+  if (!SCEL_ONLY_GAME_NUMBERS.has(gStr)) {
+    const sample = SAMPLE_GAMES.find(g => g.barcodePrefix === gStr || String(g.id).replace(/[^0-9]/g, '') === gStr);
+    if (sample) return sample;
+  }
+  return GA_SUPPLEMENTAL_GAMES.find(g => g.barcodePrefix === gStr) || null;
+}
+
+function isExplicitScOnlyGameForGa(gameNumber, customGames = []) {
+  if (!gameNumber) return false;
+  const gStr = String(gameNumber).trim();
+  if (findGeorgiaCatalogGameStrict(gStr, customGames)) return false;
+  return SCEL_ONLY_GAME_NUMBERS.has(gStr) || Boolean(findScCatalogGame(gStr, customGames)) || isScelGameNumber(gStr);
+}
 
 export function findGaCatalogGame(gameNumber, customGames = []) {
   if (!gameNumber) return null;
@@ -170,8 +261,56 @@ export function resolveBarcodeJurisdiction({
   customGames = [],
   targetJur = 'GA',
   isAutoJur = false,
-  raw = ''
+  raw = '',
+  strictGa = false
 } = {}) {
+  const isUpcSc = Boolean(digits && digits.startsWith('833283'));
+  const isUpcGa = Boolean(digits && digits.startsWith('738562'));
+
+  if (strictGa) {
+    if (isUpcSc) {
+      return {
+        effectiveJur: null,
+        gaGame: null,
+        scGame: null,
+        hasGA: false,
+        hasSC: true,
+        isConflict: false,
+        isAmbiguous: false,
+        ambiguityResult: null,
+        wrongJurisdictionResult: buildWrongJurisdictionReject(raw, 'GA', 'SC', digits.slice(7, 11) || null),
+        savedJur: null
+      };
+    }
+    const strictGaGame = findGeorgiaCatalogGameStrict(gameNumber, customGames);
+    if (!strictGaGame && isExplicitScOnlyGameForGa(gameNumber, customGames)) {
+      return {
+        effectiveJur: null,
+        gaGame: null,
+        scGame: findScCatalogGame(gameNumber, customGames),
+        hasGA: false,
+        hasSC: true,
+        isConflict: false,
+        isAmbiguous: false,
+        ambiguityResult: null,
+        wrongJurisdictionResult: buildWrongJurisdictionReject(raw, 'GA', 'SC', gameNumber),
+        savedJur: null
+      };
+    }
+    return {
+      effectiveJur: 'GA',
+      gaGame: strictGaGame,
+      scGame: null,
+      hasGA: Boolean(strictGaGame),
+      hasSC: false,
+      isConflict: false,
+      isAmbiguous: false,
+      ambiguityResult: null,
+      wrongJurisdictionResult: null,
+      savedJur: null
+    };
+  }
+
   const gaGame = findGaCatalogGame(gameNumber, customGames);
   const scGame = findScCatalogGame(gameNumber, customGames);
   const hasGA = Boolean(gaGame);
@@ -183,8 +322,6 @@ export function resolveBarcodeJurisdiction({
     )
   );
   const savedJur = basePackNumber ? getSavedPackJurisdiction(basePackNumber, gameNumber) : null;
-  const isUpcSc = Boolean(digits && digits.startsWith('833283'));
-  const isUpcGa = Boolean(digits && digits.startsWith('738562'));
   const isGaSevenDigitPack = Boolean(rawPackNumber && String(rawPackNumber).length === 7);
 
   let effectiveJur = null;
@@ -345,7 +482,21 @@ export function getStandardPackDetails(price) {
   return { bookValue, packSize };
 }
 
-export const isBoxActive = s => Boolean(s && s.status === 'ACTIVE' && s.packNumber && !s.needsActivation);
+export const isBoxActive = s => Boolean(s && s.status === 'ACTIVE' && s.packNumber && !s.needsActivation && !s.isSoldOut);
+export const isBoxSoldOut = s => Boolean(s && s.packNumber && !s.needsActivation && (s.status === 'SOLD_OUT' || s.isSoldOut));
+export const isBoxPendingActivation = s => Boolean(s && s.packNumber && (s.needsActivation || s.status === 'PENDING_ACTIVATION'));
+export const isBoxEmpty = s => Boolean(!s || (!isBoxActive(s) && !isBoxSoldOut(s) && !isBoxPendingActivation(s)));
+
+export function determinePackDirection(packSize, startTicket, parsed = null, explicitIsCountdown = null) {
+  if (typeof explicitIsCountdown === 'boolean') return explicitIsCountdown;
+  if (parsed?.inferredDetails && typeof parsed.inferredDetails.isCountdown === 'boolean') {
+    return parsed.inferredDetails.isCountdown;
+  }
+  const sz = Number(packSize) || 0;
+  const start = Number(startTicket);
+  if (sz >= 2 && !isNaN(start) && start >= sz - 1) return true;
+  return false;
+}
 
 export function isCountdownPack(slot, start, current, packSize) {
   if (!slot) return false;
@@ -357,8 +508,39 @@ export function isCountdownPack(slot, start, current, packSize) {
   return false;
 }
 
+export function hasActiveSlotSalesProgress(s) {
+  if (!s) return false;
+  return Boolean(
+    typeof s.isCountdown === 'boolean' ||
+    s.activatedThisShift ||
+    s.activatedAt ||
+    (s.packStartTicket === 0 && (s.currentTicket || 0) > 0) ||
+    (s.ticketsSold && s.ticketsSold > 0) ||
+    (s.packCumulativeSold && s.packCumulativeSold > 0) ||
+    s.scannedInEndShift ||
+    (Array.isArray(s.soldBarcodes) && s.soldBarcodes.length > 0)
+  );
+}
+
+/**
+ * Only heals legacy uninitialized startTicket (null/undefined, or an untyped Shift-1 full countdown
+ * roll left at startTicket=0 while currentTicket equals packSize-1). Never overwrites valid 0->N sales.
+ */
+export function shouldBackfillSlotStartTicket(s, shiftStatus = 'IN_PROGRESS') {
+  if (!s || s.status !== 'ACTIVE' || !s.packNumber) return false;
+  if (s.startTicket === undefined || s.startTicket === null) return true;
+  if (shiftStatus !== 'IN_PROGRESS') return false;
+  if (s.startTicket === 0 && !hasActiveSlotSalesProgress(s) && typeof s.currentTicket === 'number' && s.currentTicket > 0) {
+    const std = getStandardPackDetails(s.price || 1);
+    const packSize = Number(s.packSize || std.packSize || 100);
+    // Only heal unstarted countdown roll boundary (currentTicket === packSize - 1)
+    return s.currentTicket === packSize - 1;
+  }
+  return false;
+}
+
 export function calculateSlotSoldTickets(slot, closingTicket = null, closingSecurityCode = null) {
-  if (!slot) return 0;
+  if (!slot || slot.carriedOverSoldOut) return 0;
   const start = (slot.startTicket !== undefined && slot.startTicket !== null)
     ? Number(slot.startTicket)
     : ((slot.openTicket !== undefined && slot.openTicket !== null) ? Number(slot.openTicket) : 0);
@@ -369,8 +551,51 @@ export function calculateSlotSoldTickets(slot, closingTicket = null, closingSecu
 
   const std = getStandardPackDetails(slot.price || 1);
   const packSize = Number(slot.packSize || std.packSize || 100);
+  const isSoldOutFlag = Boolean(slot.status === 'SOLD_OUT' || slot.isSoldOut);
 
-  // 1. If start equals current, ticket position did not change (check genuine short PIN change only)
+  // Explicit ASCENDING direction (0 -> 24 = 24, 0 -> 29 = 29 on 30-pack, SOLD_OUT = packSize - start)
+  if (slot.isCountdown === false) {
+    if (isSoldOutFlag) {
+      if (current >= packSize) return Math.max(0, packSize - start);
+      return Math.max(0, current - start);
+    }
+    if (current > start) return Math.max(0, current - start);
+    if (start === current) {
+      const startSec = slot.startSecurityCode || slot.securityCode;
+      const currSec = closingSecurityCode || slot.currentSecurityCode;
+      if (startSec && currSec && String(startSec).trim() !== String(currSec).trim()) {
+        const numStart = parseInt(String(startSec).replace(/[^0-9]/g, ''), 10);
+        const numCurr = parseInt(String(currSec).replace(/[^0-9]/g, ''), 10);
+        if (!isNaN(numStart) && !isNaN(numCurr)) {
+          const pinDelta = numStart > numCurr ? (numStart - numCurr) : (numCurr - numStart);
+          if (pinDelta > 0 && pinDelta <= 5) return pinDelta;
+        }
+      }
+    }
+    return 0;
+  }
+
+  // Explicit COUNTDOWN (DESCENDING) direction (59 -> 35 = 24, 24 -> 60 SOLD_OUT = 25)
+  if (slot.isCountdown === true) {
+    if (isSoldOutFlag) {
+      if (start >= packSize) return 0;
+      if (current >= packSize) {
+        return start === 0 ? packSize : Math.min(packSize, start + 1);
+      }
+      if (start === current) return 0;
+    }
+    if (start === 0 && current === packSize - 1) return 0;
+    if (start === current) return 0;
+    if (start === 0 && current > 0 && current < packSize) {
+      return Math.max(0, packSize - current);
+    }
+    if (start > 0 && current <= start) {
+      return Math.max(0, start - current);
+    }
+    return 0;
+  }
+
+  // Legacy untyped fixtures fallback (when slot.isCountdown is undefined)
   if (start === current) {
     const startSec = slot.startSecurityCode || slot.securityCode;
     const currSec = closingSecurityCode || slot.currentSecurityCode;
@@ -387,32 +612,26 @@ export function calculateSlotSoldTickets(slot, closingTicket = null, closingSecu
     return 0;
   }
 
-  // 2. Full pack marked SOLD_OUT from opening position 0 (sold full packSize)
-  if ((slot.status === 'SOLD_OUT' || slot.isSoldOut) && start === 0 && current >= packSize) {
+  if (isSoldOutFlag && start === 0 && current >= packSize) {
     return packSize;
   }
 
-  // 3. Fresh countdown pack started at 0, top ticket scanned at end is packSize - 1 (0 sales)
   if (start === 0 && current === packSize - 1) {
     return 0;
   }
 
-  // 4. Fresh countdown pack from opening position 0 (full packSize) down to closing ticket: packSize - current (e.g. 150 - 145 = 5)
   if (start === 0 && current > (packSize / 2) && current < packSize) {
     return Math.max(0, packSize - current);
   }
 
-  // 4. Explicit sold-out countdown sentinel: start was counting down and closing reached packSize sentinel
-  if ((slot.status === 'SOLD_OUT' || slot.isSoldOut) && current >= packSize && start > (packSize / 2)) {
+  if (isSoldOutFlag && current >= packSize && start > (packSize / 2)) {
     return Math.min(packSize, start + 1);
   }
 
-  // 5. Countdown movement (descending ticket numbers, e.g. 149 -> 140 = 9, 140 -> 132 = 8)
   if (start > 0 && current <= start) {
     return Math.max(0, start - current);
   }
 
-  // 6. Ascending movement (e.g. 0 -> 15 = 15, 10 -> 25 = 15)
   if (current > start) {
     return Math.max(0, current - start);
   }
@@ -439,7 +658,7 @@ export function calculateSlotRemainingTickets(slot, soldOverride = null) {
     if (start === 0 && current === packSize - 1) {
       return packSize;
     }
-    if (start === 0 && current > (packSize / 2) && current < packSize) {
+    if (start === 0 && current > 0 && current < packSize && (slot.isCountdown === true || current > (packSize / 2))) {
       return Math.max(0, Math.min(packSize, current));
     }
     if (slot.packStartTicket === 0 && (slot.packCumulativeSoldBase > 0 || slot.packCumulativeSold > 0)) {
@@ -452,14 +671,63 @@ export function calculateSlotRemainingTickets(slot, soldOverride = null) {
 
 export function calculateSoldOutRecordTickets(so) {
   if (!so) return 0;
-  if (so.ticketsSold !== undefined && so.ticketsSold !== null) return Number(so.ticketsSold) || 0;
+  if (so.ticketsSold !== undefined && so.ticketsSold !== null) return Math.max(0, Number(so.ticketsSold) || 0);
+  const start = so.startTicket ?? so.openTicket ?? so.open ?? 0;
+  const close = so.closeTicket ?? so.currentTicket ?? so.close ?? 0;
+  if (Number(start) === Number(close)) return 0;
+  const isPartial = Boolean(so.isReturned || so.isPartialTakeOut || so.isDiscontinued || so.isDamaged);
   return calculateSlotSoldTickets({
-    startTicket: so.startTicket ?? 0,
-    currentTicket: so.closeTicket ?? so.currentTicket ?? 0,
-    packSize: so.packSize,
-    price: so.price,
-    status: so.isReturned ? 'RETURNED' : 'SOLD_OUT',
-    isSoldOut: !so.isReturned
+    ...so,
+    startTicket: start,
+    currentTicket: close,
+    status: isPartial ? 'RETURNED' : 'SOLD_OUT',
+    isSoldOut: !isPartial
+  });
+}
+
+/**
+ * Authoritative direction-aware sold-ticket calculator for persisted daily/shift report rows.
+ * Handles both explicit sold counts and ascending/countdown open->close intervals (never clamps close - open).
+ */
+export function computeReportBoxSoldCount(boxOrSlot) {
+  if (!boxOrSlot || boxOrSlot.isEmpty || boxOrSlot.status === 'EMPTY' || boxOrSlot.status === 'PENDING_ACTIVATION' || boxOrSlot.carriedOverSoldOut) return 0;
+  const parseSafe = (v, def = 0) => {
+    if (v === null || v === undefined || v === '' || v === '-') return def;
+    const n = parseInt(String(v).replace(/[^0-9-]/g, ''), 10);
+    return isNaN(n) ? def : n;
+  };
+  const parseMoney = (v, def = 0) => {
+    if (v === null || v === undefined || v === '' || v === '-') return def;
+    const n = parseFloat(String(v).replace(/[^0-9.-]/g, ''));
+    return isNaN(n) ? def : n;
+  };
+  if (boxOrSlot.sold !== undefined && boxOrSlot.sold !== null && boxOrSlot.sold !== '-') {
+    const n = parseInt(String(boxOrSlot.sold), 10);
+    if (!isNaN(n) && n >= 0) return n;
+  }
+  const explicitSold = (boxOrSlot.ticketsSold !== undefined && boxOrSlot.ticketsSold !== null)
+    ? parseInt(String(boxOrSlot.ticketsSold), 10)
+    : NaN;
+  const isUnscannedZero = Boolean(
+    boxOrSlot.declaredOutThere ||
+    boxOrSlot.endShiftResolution === 'CARRY_FORWARD' ||
+    boxOrSlot.scannedInEndShift === false
+  );
+  if (!isNaN(explicitSold) && explicitSold > 0) return explicitSold;
+  if (!isNaN(explicitSold) && explicitSold === 0 && isUnscannedZero) return 0;
+  if (boxOrSlot.isSoldOut || boxOrSlot.isReturned) {
+    return calculateSoldOutRecordTickets(boxOrSlot);
+  }
+  const start = boxOrSlot.startTicket !== undefined ? parseSafe(boxOrSlot.startTicket, 0) : parseSafe(boxOrSlot.open, 0);
+  const current = boxOrSlot.currentTicket !== undefined
+    ? parseSafe(boxOrSlot.currentTicket, start)
+    : (boxOrSlot.closeTicket !== undefined ? parseSafe(boxOrSlot.closeTicket, start) : parseSafe(boxOrSlot.close, start));
+  return calculateSlotSoldTickets({
+    ...boxOrSlot,
+    startTicket: start,
+    currentTicket: current,
+    price: parseMoney(boxOrSlot.price, 0),
+    packSize: boxOrSlot.packSize ? parseSafe(boxOrSlot.packSize, 0) : undefined
   });
 }
 
@@ -571,20 +839,23 @@ export function inferPackDetailsFromCountdown(ticketNumber, securityCode) {
 // - 14-digit continuous barcode: "16480183788000" (tix 000), "16480183780001" (tix 001), "16720072520007" (tix 007)
 // - 17-digit barcode: "16480183788000029"
 // - 11-digit pack manifest: "16480183788"
-export function parseLotteryBarcode(raw, customGames = [], jurisdiction = 'GA') {
+export function parseLotteryBarcode(raw, customGames = [], jurisdiction = 'GA', options = {}) {
   const isAutoJur = jurisdiction === 'AUTO' || jurisdiction === null || jurisdiction === '';
   const targetJur = isAutoJur ? 'AUTO' : normalizeLotteryJurisdiction(jurisdiction);
-  const parsed = parseLotteryBarcodeCore(raw, customGames, jurisdiction);
-  return enrichAndNormalizeParsed(parsed, customGames, targetJur);
+  const parsed = parseLotteryBarcodeCore(raw, customGames, jurisdiction, options);
+  return enrichAndNormalizeParsed(parsed, customGames, targetJur, options);
 }
 
-function enrichAndNormalizeParsed(r, customGames = [], targetJur = 'GA') {
+function enrichAndNormalizeParsed(r, customGames = [], targetJur = 'GA', options = {}) {
   if (!r || !r.isValid) return r;
   if (r.jurisdiction === 'SC') return r;
-  const gaGame = findGaCatalogGame(r.gameNumber, customGames);
-  const scGame = findScCatalogGame(r.gameNumber, customGames);
+  const strictGa = Boolean(options?.strictEngine && targetJur === 'GA');
+  const gaGame = strictGa
+    ? findGeorgiaCatalogGameStrict(r.gameNumber, customGames)
+    : findGaCatalogGame(r.gameNumber, customGames);
+  const scGame = strictGa ? null : findScCatalogGame(r.gameNumber, customGames);
   const hasConflict = Boolean(
-    gaGame && scGame && (
+    !strictGa && gaGame && scGame && (
       Number(gaGame.price) !== Number(scGame.price) ||
       Number(gaGame.packSize) !== Number(scGame.packSize)
     )
@@ -596,9 +867,9 @@ function enrichAndNormalizeParsed(r, customGames = [], targetJur = 'GA') {
     price: r.price ?? gaGame?.price ?? r.inferredDetails?.price ?? null,
     packSize: r.packSize ?? gaGame?.packSize ?? r.inferredDetails?.packSize ?? null,
     gameName: r.gameName ?? gaGame?.name ?? null,
-    isCollision: Boolean(r.isCollision || (hasConflict && !getSavedPackJurisdiction(r.basePackNumber || r.packNumber, r.gameNumber))),
-    collisionGame: r.collisionGame || (hasConflict ? r.gameNumber : null),
-    candidateJurisdictions: r.candidateJurisdictions || (hasConflict ? ['GA', 'SC'] : null)
+    isCollision: strictGa ? false : Boolean(r.isCollision || (hasConflict && !getSavedPackJurisdiction(r.basePackNumber || r.packNumber, r.gameNumber))),
+    collisionGame: strictGa ? null : (r.collisionGame || (hasConflict ? r.gameNumber : null)),
+    candidateJurisdictions: strictGa ? null : (r.candidateJurisdictions || (hasConflict ? ['GA', 'SC'] : null))
   };
   return withFullGaPackNumber(enriched);
 }
@@ -620,11 +891,16 @@ function withFullGaPackNumber(r) {
   return { ...r, packNumber: full, packClean: full.replace(/^0+/, '') || full };
 }
 
-function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
+function isKnownGamePrefixStrictGa(prefix, customGames = []) {
+  return Boolean(findGeorgiaCatalogGameStrict(prefix, customGames));
+}
+
+function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA', options = {}) {
   if (!raw) return null;
   const isAutoJur = jurisdiction === 'AUTO' || jurisdiction === null || jurisdiction === '';
   const targetJur = isAutoJur ? 'AUTO' : normalizeLotteryJurisdiction(jurisdiction);
-  if (targetJur === 'SC') {
+  const strictGa = Boolean(options?.strictEngine && targetJur === 'GA');
+  if (!strictGa && targetJur === 'SC') {
     return adaptScelToLotteryBarcode(raw, customGames);
   }
 
@@ -657,11 +933,19 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
       customGames,
       targetJur,
       isAutoJur,
-      raw
+      raw,
+      strictGa
     });
+    if (jurRes.wrongJurisdictionResult) return jurRes.wrongJurisdictionResult;
     if (jurRes.isAmbiguous) return jurRes.ambiguityResult;
-    if (jurRes.effectiveJur === 'SC') {
+    if (!strictGa && jurRes.effectiveJur === 'SC') {
       return adaptScelToLotteryBarcode(raw, customGames);
+    }
+    // Structural SC rejection for shared/overlapping game numbers: a 4-segment
+    // GGGG-PPPPPP-C-TTT barcode whose check digit validates as SCEL is a South
+    // Carolina ticket, never a Georgia one, even when the game number exists in both catalogs.
+    if (strictGa && String(scCheck) === computeScCheckDigit(scPack)) {
+      return buildWrongJurisdictionReject(raw, 'GA', 'SC', scGameNum);
     }
   }
 
@@ -670,13 +954,16 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
   const fourPartMatch = s.match(/^(\d{3,5})[-_/\s.:]+(\d{5,8})[-_/\s.:]+(\d{1,2})[-_/\s.:]+(\d{1,4})(?:[-_/\s.:]*[([{]?(\d{1,4})[)\]}]?)?$/);
   if (fourPartMatch) {
     const gameNumber = fourPartMatch[1];
+    if (strictGa && isExplicitScOnlyGameForGa(gameNumber, customGames)) {
+      return buildWrongJurisdictionReject(raw, 'GA', 'SC', gameNumber);
+    }
     const packNumber = fourPartMatch[2];
     const checkCode = fourPartMatch[3];
     const ticketNumber = parseInt(fourPartMatch[4], 10);
     const ticketString = String(fourPartMatch[4]).padStart(3, '0');
     const securityCode = fourPartMatch[5] || null;
     const inferredDetails = securityCode ? inferPackDetailsFromCountdown(ticketNumber, securityCode) : null;
-    const isLotteryGame = isKnownGamePrefix(gameNumber, customGames, targetJur) || (inferredDetails !== null);
+    const isLotteryGame = (strictGa ? isKnownGamePrefixStrictGa(gameNumber, customGames) : isKnownGamePrefix(gameNumber, customGames, targetJur)) || (inferredDetails !== null);
 
     if (!isLotteryGame || isNaN(ticketNumber) || ticketNumber > 999) {
       return {
@@ -687,7 +974,7 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
       };
     }
 
-    const gaGame = findGaCatalogGame(gameNumber, customGames);
+    const gaGame = strictGa ? findGeorgiaCatalogGameStrict(gameNumber, customGames) : findGaCatalogGame(gameNumber, customGames);
     const sec = securityCode || computeLotterySeriesCode(gameNumber, ticketNumber, customGames, gaGame?.packSize || inferredDetails?.packSize, 'GA');
     const fullPack = checkCode ? `${packNumber}-${checkCode}` : packNumber;
     const packClean = packNumber.replace(/^0+/, '') || packNumber;
@@ -730,17 +1017,20 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
       customGames,
       targetJur,
       isAutoJur,
-      raw
+      raw,
+      strictGa
     });
+    if (jurRes.wrongJurisdictionResult) return jurRes.wrongJurisdictionResult;
     if (jurRes.isAmbiguous) return jurRes.ambiguityResult;
-    if (jurRes.effectiveJur === 'SC') {
+    if (!strictGa && jurRes.effectiveJur === 'SC') {
       return adaptScelToLotteryBarcode(s, customGames);
     }
     let ticketString = parenContinuousMatch[4];
     let ticketNumber = parseInt(ticketString, 10);
     const securityCode = parenContinuousMatch[5];
     let inferredDetails = securityCode ? inferPackDetailsFromCountdown(ticketNumber, securityCode) : null;
-    if (checkCode !== null && !inferredDetails && !findGaCatalogGame(gameNumber, customGames)) {
+    const gaMatchLookup = strictGa ? findGeorgiaCatalogGameStrict(gameNumber, customGames) : findGaCatalogGame(gameNumber, customGames);
+    if (checkCode !== null && !inferredDetails && !gaMatchLookup) {
       const altTixStr = checkCode + ticketString.slice(0, 2);
       const altTixNum = parseInt(altTixStr, 10);
       const altInferred = securityCode ? inferPackDetailsFromCountdown(altTixNum, securityCode) : null;
@@ -751,7 +1041,7 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
         inferredDetails = altInferred;
       }
     }
-    const isLotteryGame = isKnownGamePrefix(gameNumber, customGames) || (inferredDetails !== null);
+    const isLotteryGame = (strictGa ? isKnownGamePrefixStrictGa(gameNumber, customGames) : isKnownGamePrefix(gameNumber, customGames)) || (inferredDetails !== null);
 
     if (!isLotteryGame || isNaN(ticketNumber) || ticketNumber > 999) {
       return {
@@ -762,12 +1052,13 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
       };
     }
 
-    const sec = securityCode || computeLotterySeriesCode(gameNumber, ticketNumber, customGames, inferredDetails?.packSize);
+    const sec = securityCode || computeLotterySeriesCode(gameNumber, ticketNumber, customGames, gaMatchLookup?.packSize || inferredDetails?.packSize, 'GA');
     const fullPack = checkCode ? `${packNumber}-${checkCode}` : packNumber;
     const packClean = packNumber.replace(/^0+/, '') || packNumber;
 
     return {
       isValid: true,
+      jurisdiction: 'GA',
       gameNumber,
       basePackNumber: packNumber,
       packNumber: packNumber,
@@ -789,8 +1080,10 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
 
   // Pattern 1: 3-segment format: Game - Pack - Ticket (Check/Security)
   // e.g. "1898-0019425-084(015)", "1234-567890-001[023]", "1648-018378-000", "1417-0670170-009(290)"
+  // Exclude 3-segment GA pack barcodes like "1910-001662-4" (6-digit pack + 1-digit check without ticket) so Pattern 2a handles them cleanly.
   const delimitedMatch = s.match(/^(\d{3,5})[-_/\s.:]+(\d{5,8})[-_/\s.:]+(\d{1,3})(?:[-_/\s.:]*[([{]?(\d{1,4})[)\]}]?)?$/);
-  if (delimitedMatch) {
+  const isThreeSegPackWithCheck = Boolean(delimitedMatch && delimitedMatch[2].length === 6 && delimitedMatch[3].length === 1 && !delimitedMatch[4]);
+  if (delimitedMatch && !isThreeSegPackWithCheck) {
     const gameNumber = delimitedMatch[1];
     let packNumber = delimitedMatch[2];
     const seg3Num = parseInt(delimitedMatch[3], 10);
@@ -826,15 +1119,17 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
       customGames,
       targetJur,
       isAutoJur,
-      raw
+      raw,
+      strictGa
     });
+    if (jurRes.wrongJurisdictionResult) return jurRes.wrongJurisdictionResult;
     if (jurRes.isAmbiguous) return jurRes.ambiguityResult;
-    if (jurRes.effectiveJur === 'SC') {
+    if (!strictGa && jurRes.effectiveJur === 'SC') {
       return adaptScelToLotteryBarcode(s, customGames);
     }
 
     const inferredDetails = securityCode ? inferPackDetailsFromCountdown(ticketNumber, securityCode) : null;
-    const isLotteryGame = isKnownGamePrefix(gameNumber, customGames) || (inferredDetails !== null);
+    const isLotteryGame = (strictGa ? isKnownGamePrefixStrictGa(gameNumber, customGames) : isKnownGamePrefix(gameNumber, customGames)) || (inferredDetails !== null);
 
     if (!isLotteryGame || isNaN(ticketNumber) || ticketNumber > 999) {
       return {
@@ -845,12 +1140,13 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
       };
     }
 
-    const sec = securityCode || computeLotterySeriesCode(gameNumber, ticketNumber, customGames, inferredDetails?.packSize);
+    const sec = securityCode || computeLotterySeriesCode(gameNumber, ticketNumber, customGames, jurRes.gaGame?.packSize || inferredDetails?.packSize, 'GA');
     const fullPack = checkCode ? `${packNumber}-${checkCode}` : packNumber;
     const packClean = packNumber.replace(/^0+/, '') || packNumber;
 
     return {
       isValid: true,
+      jurisdiction: 'GA',
       gameNumber,
       rawPackNumber,
       basePackNumber: packNumber,
@@ -877,7 +1173,10 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
   const parenthesizedTixMatch = s.match(/^(\d{3,5})[-_/\s.:]+(\d{5,8})[-_/\s.:]*[([{](\d{1,4})[)\]}]$/);
   if (parenthesizedTixMatch) {
     const gameNumber = parenthesizedTixMatch[1];
-    const isLotteryGame = isKnownGamePrefix(gameNumber, customGames);
+    if (strictGa && isExplicitScOnlyGameForGa(gameNumber, customGames)) {
+      return buildWrongJurisdictionReject(raw, 'GA', 'SC', gameNumber);
+    }
+    const isLotteryGame = strictGa ? isKnownGamePrefixStrictGa(gameNumber, customGames) : isKnownGamePrefix(gameNumber, customGames);
     let packNumber = parenthesizedTixMatch[2];
     let checkCode = null;
     if (packNumber.length === 7) {
@@ -896,12 +1195,13 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
       };
     }
 
-    const sec = computeLotterySeriesCode(gameNumber, ticketNumber, customGames);
+    const sec = computeLotterySeriesCode(gameNumber, ticketNumber, customGames, null, 'GA');
     const fullPack = checkCode ? `${packNumber}-${checkCode}` : packNumber;
     const packClean = fullPack.replace(/^0+/, '') || fullPack;
 
     return {
       isValid: true,
+      jurisdiction: 'GA',
       gameNumber,
       basePackNumber: packNumber,
       packNumber: fullPack,
@@ -924,9 +1224,12 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
   const gamePackMatch = s.match(/^(\d{3,5})[-_/\s.:]+(\d{5,8})(?:[-_/\s.:]+(\d{1,2}))?$/);
   if (gamePackMatch) {
     const gameNumber = gamePackMatch[1];
+    if (strictGa && isExplicitScOnlyGameForGa(gameNumber, customGames)) {
+      return buildWrongJurisdictionReject(raw, 'GA', 'SC', gameNumber);
+    }
     let packNumber = gamePackMatch[2];
     let checkCode = gamePackMatch[3] || null;
-    if (isKnownGamePrefix(gameNumber, customGames)) {
+    if (strictGa ? isKnownGamePrefixStrictGa(gameNumber, customGames) : isKnownGamePrefix(gameNumber, customGames)) {
       if (packNumber.length === 7 && checkCode === null) {
         checkCode = packNumber.slice(6, 7);
         packNumber = packNumber.slice(0, 6);
@@ -937,6 +1240,7 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
       return {
         isValid: true,
         isPackBarcode: true,
+        jurisdiction: 'GA',
         gameNumber,
         basePackNumber: packNumber,
         packNumber: fullPack,
@@ -980,10 +1284,12 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
       customGames,
       targetJur,
       isAutoJur,
-      raw
+      raw,
+      strictGa
     });
+    if (jurRes.wrongJurisdictionResult) return jurRes.wrongJurisdictionResult;
     if (jurRes.isAmbiguous) return jurRes.ambiguityResult;
-    if (jurRes.effectiveJur === 'SC') {
+    if (!strictGa && jurRes.effectiveJur === 'SC') {
       return adaptScelToLotteryBarcode(digits, customGames);
     }
     const ticketNumber = parseInt(digits.slice(11, 14), 10); // 3-digit ticket (000)
@@ -991,7 +1297,7 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
     const parenMatch = s.match(/[([{](\d{1,4})[)\]}]/);
     const securityCode = parenMatch ? parenMatch[1] : digits.slice(14, 17);
     const inferredDetails = inferPackDetailsFromCountdown(ticketNumber, securityCode);
-    const isLotteryGame = isKnownGamePrefix(gameNumber, customGames, 'GA') || (inferredDetails !== null);
+    const isLotteryGame = (strictGa ? isKnownGamePrefixStrictGa(gameNumber, customGames) : isKnownGamePrefix(gameNumber, customGames, 'GA')) || (inferredDetails !== null);
     if (!isLotteryGame || isNaN(ticketNumber) || ticketNumber > 999) {
       return {
         isValid: false,
@@ -1007,6 +1313,7 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
     const packClean = packNumber.replace(/^0+/, '') || packNumber;
     return {
       isValid: true,
+      jurisdiction: 'GA',
       gameNumber,
       basePackNumber: packNumber,
       packNumber: packNumber,
@@ -1029,13 +1336,16 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
   // 16 digits: 4 game + 6 pack + 3 ticket + 3 security (13 core ticket digits without check digit + 3 PIN digits)
   if (digits.length === 16) {
     const gameNumber = digits.slice(0, 4);
+    if (strictGa && isExplicitScOnlyGameForGa(gameNumber, customGames)) {
+      return buildWrongJurisdictionReject(raw, 'GA', 'SC', gameNumber);
+    }
     const packNumber = digits.slice(4, 10); // 6-digit pack
     const ticketNumber = parseInt(digits.slice(10, 13), 10); // 3-digit ticket
     const ticketString = digits.slice(10, 13);
     const parenMatch = s.match(/[([{](\d{1,4})[)\]}]/);
     const securityCode = parenMatch ? parenMatch[1] : digits.slice(13, 16);
     const inferredDetails = inferPackDetailsFromCountdown(ticketNumber, securityCode);
-    const isLotteryGame = isKnownGamePrefix(gameNumber, customGames) || (inferredDetails !== null);
+    const isLotteryGame = (strictGa ? isKnownGamePrefixStrictGa(gameNumber, customGames) : isKnownGamePrefix(gameNumber, customGames)) || (inferredDetails !== null);
     if (!isLotteryGame || isNaN(ticketNumber) || ticketNumber > 999) {
       return {
         isValid: false,
@@ -1084,15 +1394,17 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
       customGames,
       targetJur,
       isAutoJur,
-      raw
+      raw,
+      strictGa
     });
+    if (jurRes.wrongJurisdictionResult) return jurRes.wrongJurisdictionResult;
     if (jurRes.isAmbiguous) return jurRes.ambiguityResult;
-    if (jurRes.effectiveJur === 'SC') {
+    if (!strictGa && jurRes.effectiveJur === 'SC') {
       return adaptScelToLotteryBarcode(digits, customGames);
     }
 
     const gNum = parseInt(gameNumber, 10);
-    const isLotteryGame = isKnownGamePrefix(gameNumber, customGames, 'GA') || (gNum >= 100 && gNum <= 9999);
+    const isLotteryGame = (strictGa ? isKnownGamePrefixStrictGa(gameNumber, customGames) : isKnownGamePrefix(gameNumber, customGames, 'GA')) || (gNum >= 100 && gNum <= 9999);
     if (!isLotteryGame) {
       return {
         isValid: false,
@@ -1160,9 +1472,9 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
       fullId: `${gameNumber}-${packNumber}${checkCode ? '-' + checkCode : ''}-${ticketString}(${sec})`,
       displayBarcode: (checkCode ? `${gameNumber}-${packNumber}-${checkCode}-${ticketString} (${sec})` : `${gameNumber}-${packNumber}-${ticketString} (${sec})`),
       inferredDetails,
-      isCollision: Boolean(isSC && isGA && jurRes.isConflict && !jurRes.savedJur),
-      collisionGame: (isSC && isGA && jurRes.isConflict && !jurRes.savedJur) ? gameNumber : null,
-      candidateJurisdictions: (isSC && isGA && jurRes.isConflict && !jurRes.savedJur) ? ['SC', 'GA'] : null,
+      isCollision: strictGa ? false : Boolean(isSC && isGA && jurRes.isConflict && !jurRes.savedJur),
+      collisionGame: (strictGa ? false : (isSC && isGA && jurRes.isConflict && !jurRes.savedJur)) ? gameNumber : null,
+      candidateJurisdictions: (strictGa ? false : (isSC && isGA && jurRes.isConflict && !jurRes.savedJur)) ? ['SC', 'GA'] : null,
       raw
     };
   }
@@ -1181,10 +1493,14 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
       customGames,
       targetJur,
       isAutoJur,
-      raw
+      raw,
+      strictGa
     });
+    if (jurRes.wrongJurisdictionResult) return jurRes.wrongJurisdictionResult;
     if (jurRes.isAmbiguous) return jurRes.ambiguityResult;
-    const isLotteryGame = isKnownGamePrefix(gameNumber, customGames, jurRes.effectiveJur);
+    const isLotteryGame = strictGa
+      ? isKnownGamePrefixStrictGa(gameNumber, customGames)
+      : isKnownGamePrefix(gameNumber, customGames, jurRes.effectiveJur);
     if (isLotteryGame) {
       const ticketNumber = parseInt(digits.slice(11, 14), 10);
       const ticketString = digits.slice(11, 14);
@@ -1226,8 +1542,11 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
   // 18 to 30 digits: Continuous barcode with trailing validation digits (2D/PDF417/GS1 scratch barcode)
   if (digits.length >= 18 && digits.length <= 30) {
     const gameNumber = digits.slice(0, 4);
+    if (strictGa && isExplicitScOnlyGameForGa(gameNumber, customGames)) {
+      return buildWrongJurisdictionReject(raw, 'GA', 'SC', gameNumber);
+    }
     const gNum = parseInt(gameNumber, 10);
-    const isLotteryGame = isKnownGamePrefix(gameNumber, customGames) || (gNum >= 100 && gNum <= 9999);
+    const isLotteryGame = (strictGa ? isKnownGamePrefixStrictGa(gameNumber, customGames) : isKnownGamePrefix(gameNumber, customGames)) || (gNum >= 100 && gNum <= 9999);
     if (!isLotteryGame) {
       return {
         isValid: false,
@@ -1254,14 +1573,16 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
       customGames,
       targetJur,
       isAutoJur,
-      raw
+      raw,
+      strictGa
     });
+    if (jurRes.wrongJurisdictionResult) return jurRes.wrongJurisdictionResult;
     if (jurRes.isAmbiguous) return jurRes.ambiguityResult;
 
     const matched = jurRes.effectiveJur === 'SC' ? jurRes.scGame : jurRes.gaGame;
     const knownPackSize = matched?.packSize || (matched?.price ? getStandardPackDetails(matched.price).packSize : null);
 
-    const isSCELGame = jurRes.effectiveJur === 'SC';
+    const isSCELGame = !strictGa && jurRes.effectiveJur === 'SC';
     if (isSCELGame) {
       return adaptScelToLotteryBarcode(s, customGames);
     }
@@ -1327,10 +1648,14 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
       customGames,
       targetJur,
       isAutoJur,
-      raw
+      raw,
+      strictGa
     });
+    if (jurRes.wrongJurisdictionResult) return jurRes.wrongJurisdictionResult;
     if (jurRes.isAmbiguous) return jurRes.ambiguityResult;
-    const isLotteryGame = isKnownGamePrefix(gameNumber, customGames, jurRes.effectiveJur);
+    const isLotteryGame = strictGa
+      ? isKnownGamePrefixStrictGa(gameNumber, customGames)
+      : isKnownGamePrefix(gameNumber, customGames, jurRes.effectiveJur);
     if (isLotteryGame) {
       const ticketNumber = parseInt(digits.slice(10, 13), 10);
       const ticketString = digits.slice(10, 13);
@@ -1370,9 +1695,14 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
   if (digits.length === 12) {
     const isSCEL = digits.startsWith('833283');
     const isGALottery = digits.startsWith('738562');
+    if (strictGa && isSCEL) {
+      return buildWrongJurisdictionReject(raw, 'GA', 'SC', digits.slice(7, 11) || null);
+    }
     if (isSCEL || isGALottery) {
       const gNum = isSCEL ? digits.slice(7, 11) : digits.slice(6, 10);
-      const matched = isSCEL ? findScCatalogGame(gNum, customGames) : findGaCatalogGame(gNum, customGames);
+      const matched = isSCEL
+        ? findScCatalogGame(gNum, customGames)
+        : (strictGa ? findGeorgiaCatalogGameStrict(gNum, customGames) : findGaCatalogGame(gNum, customGames));
       return {
         isValid: true,
         isLotteryUPC: true,
@@ -1392,15 +1722,19 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
       };
     }
     const gameNumber = digits.slice(0, 4);
-    const isLotteryGame = isKnownGamePrefix(gameNumber, customGames);
+    if (strictGa && isExplicitScOnlyGameForGa(gameNumber, customGames)) {
+      return buildWrongJurisdictionReject(raw, 'GA', 'SC', gameNumber);
+    }
+    const isLotteryGame = strictGa ? isKnownGamePrefixStrictGa(gameNumber, customGames) : isKnownGamePrefix(gameNumber, customGames);
     if (isLotteryGame) {
       const packNumber = digits.slice(4, 10);
       const ticketNumber = parseInt(digits.slice(10, 12), 10);
       const ticketString = digits.slice(10, 12).padStart(3, '0');
       if (!isNaN(ticketNumber) && ticketNumber <= 999) {
-        const sec = computeLotterySeriesCode(gameNumber, ticketNumber, customGames);
+        const sec = computeLotterySeriesCode(gameNumber, ticketNumber, customGames, null, 'GA');
         return {
           isValid: true,
+          jurisdiction: 'GA',
           gameNumber,
           packNumber,
           packClean: packNumber.replace(/^0+/, '') || packNumber,
@@ -1428,7 +1762,10 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
   // 11 digits: 4 game + 6 pack + 1 check (Pack Barcode / Book Manifest Barcode)
   if (digits.length === 11) {
     const gameNumber = digits.slice(0, 4);
-    const isLotteryGame = isKnownGamePrefix(gameNumber, customGames);
+    if (strictGa && isExplicitScOnlyGameForGa(gameNumber, customGames)) {
+      return buildWrongJurisdictionReject(raw, 'GA', 'SC', gameNumber);
+    }
+    const isLotteryGame = strictGa ? isKnownGamePrefixStrictGa(gameNumber, customGames) : isKnownGamePrefix(gameNumber, customGames);
     if (isLotteryGame) {
       const packNumber = digits.slice(4, 10); // 6-digit pack
       const checkCode = digits.slice(10, 11);
@@ -1443,10 +1780,12 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
         customGames,
         targetJur,
         isAutoJur,
-        raw
+        raw,
+        strictGa
       });
+      if (jurRes.wrongJurisdictionResult) return jurRes.wrongJurisdictionResult;
       if (jurRes.isAmbiguous) return jurRes.ambiguityResult;
-      const isSC = jurRes.effectiveJur === 'SC';
+      const isSC = !strictGa && jurRes.effectiveJur === 'SC';
       return {
         isValid: true,
         isPackBarcode: true,
@@ -1478,12 +1817,16 @@ function parseLotteryBarcodeCore(raw, customGames = [], jurisdiction = 'GA') {
   // 10 digits: 4 game + 6 pack (Pack Barcode)
   if (digits.length === 10) {
     const gameNumber = digits.slice(0, 4);
-    const isLotteryGame = isKnownGamePrefix(gameNumber, customGames);
+    if (strictGa && isExplicitScOnlyGameForGa(gameNumber, customGames)) {
+      return buildWrongJurisdictionReject(raw, 'GA', 'SC', gameNumber);
+    }
+    const isLotteryGame = strictGa ? isKnownGamePrefixStrictGa(gameNumber, customGames) : isKnownGamePrefix(gameNumber, customGames);
     if (isLotteryGame) {
       const packNumber = digits.slice(4, 10);
       return {
         isValid: true,
         isPackBarcode: true,
+        jurisdiction: 'GA',
         gameNumber,
         packNumber,
         packClean: packNumber.replace(/^0+/, '') || packNumber,
@@ -1646,39 +1989,216 @@ export function getBasePackNumber(pack) {
 }
 
 /**
- * Full 7-digit Georgia book number (6-digit pack + following digit), leading zeros stripped,
- * or '' when the input doesn't carry that 7th digit (e.g. a hand-typed 6-digit pack or 10/13/16-digit codes).
- * "19080018902040" / "1908-001890-2-040" / "001890-2" / "0018902" -> "18902"
+ * Full zero-padded 7-digit Georgia book number (e.g. "0016624", "0018902"),
+ * or '' when the input doesn't carry that 7th digit (e.g. a hand-typed 6-digit pack).
  */
-export function getFullPackNumber(pack) {
+export function getZeroPaddedFullPackNumber(pack, customGames = []) {
   if (!pack) return '';
-  const s = String(pack).replace(/[\r\n\t]/g, '').replace(/^\][a-zA-Z0-9]{2,3}/, '').trim();
-  const strip = v => v.replace(/^0+/, '') || v;
+  const s = String(pack).replace(/[\r\n\t]/g, '').replace(/^\][a-zA-Z0-9]{2,3}/, '').trim().replace(/^#/, '').trim();
   const four = s.match(/^(\d{3,5})[-_/\s.:]+(\d{6})[-_/\s.:]+(\d)[-_/\s.:]+\d{1,4}/);
-  if (four) return strip(four[2] + four[3]);
+  if (four) return four[2] + four[3];
+  const threeSeven = s.match(/^(\d{3,5})[-_/\s.:]+(\d{7})[-_/\s.:]+\d{1,4}/);
+  if (threeSeven) return threeSeven[2];
   const parts = s.split(/[-_\s]+/);
-  if (parts.length === 2 && /^\d{6}$/.test(parts[0]) && /^\d$/.test(parts[1])) return strip(parts[0] + parts[1]);
-  if (parts.length === 3 && /^\d{3,5}$/.test(parts[0]) && /^\d{6}$/.test(parts[1]) && /^\d$/.test(parts[2])) return strip(parts[1] + parts[2]);
+  if (parts.length === 2 && /^\d{6}$/.test(parts[0]) && /^\d$/.test(parts[1])) return parts[0] + parts[1];
+  if (parts.length === 3 && /^\d{3,5}$/.test(parts[0]) && /^\d{6}$/.test(parts[1]) && /^\d$/.test(parts[2])) return parts[1] + parts[2];
+  if (parts.length === 2 && /^\d{3,5}$/.test(parts[0]) && /^\d{7}$/.test(parts[1])) return parts[1];
   if (!/^\d+$/.test(s)) return '';
-  if (s.length === 7) return strip(s);
+  if (s.length === 7) return s;
   // Full barcodes: let the parser decide where the book digits are (layouts differ by game and length)
   if (s.length >= 10) {
-    const p = parseLotteryBarcode(s);
-    return p && p.isValid && /^\d{7}$/.test(String(p.packNumber || '')) ? strip(p.packNumber) : '';
+    const p = parseLotteryBarcode(s, customGames, 'GA');
+    return p && p.isValid && /^\d{7}$/.test(String(p.packNumber || '')) ? String(p.packNumber) : '';
   }
   return '';
 }
 
 /**
- * Same physical book? When both sides carry the full 7-digit book number they must match exactly,
- * so neighbouring books (0018902 / 0018903) stay separate. Otherwise fall back to the 6-digit pack
- * (older boxes saved with 6 digits, hand-typed numbers).
+ * Full 7-digit Georgia book number (6-digit pack + following digit), leading zeros stripped,
+ * or '' when the input doesn't carry that 7th digit (e.g. a hand-typed 6-digit pack or 10/13/16-digit codes).
+ * "19080018902040" / "1908-001890-2-040" / "001890-2" / "0018902" -> "18902"
  */
-export function isPackNumberMatch(packA, packB) {
+export function getFullPackNumber(pack) {
+  const padded = getZeroPaddedFullPackNumber(pack);
+  return padded ? (padded.replace(/^0+/, '') || padded) : '';
+}
+
+/**
+ * Recovers complete zero-padded 7-digit pack identity from a slot's stored barcode history when packNumber is 6 digits.
+ */
+export function recoverSevenDigitPackFromSlot(slot, customGames = [], jurisdiction = 'GA') {
+  if (!slot) return '';
+  const effectiveJur = slot.jurisdiction
+    ? normalizeLotteryJurisdiction(slot.jurisdiction)
+    : normalizeLotteryJurisdiction(jurisdiction || 'GA');
+  if (effectiveJur === 'SC') return '';
+  const direct = getZeroPaddedFullPackNumber(slot.packNumber, customGames)
+    || getZeroPaddedFullPackNumber(slot.packCombined, customGames)
+    || getZeroPaddedFullPackNumber(slot.pack, customGames)
+    || getZeroPaddedFullPackNumber(slot.canonicalPack, customGames);
+  if (direct) return direct;
+  const base6 = String(slot.basePackNumber || '').trim();
+  const chk1 = slot.checkDigit !== undefined && slot.checkDigit !== null ? String(slot.checkDigit).trim() : '';
+  if (/^\d{6}$/.test(base6) && /^\d$/.test(chk1)) {
+    return `${base6}${chk1}`;
+  }
+  const extractFromEntry = (b) => (typeof b === 'string'
+    ? b
+    : (b?.rawBarcode || b?.originalBarcode || b?.standardBarcode || b?.displayBarcode || b?.barcode));
+  const candidates = [
+    slot.pendingEndShiftBarcode,
+    slot.pendingEndShiftEffectiveBarcode,
+    slot.pendingEndShiftParsed?.standardBarcode,
+    slot.pendingEndShiftParsed?.displayBarcode,
+    slot.barcode,
+    slot.originalBarcode,
+    slot.standardBarcode,
+    slot.displayBarcode,
+    ...(Array.isArray(slot.scannedBarcodes) ? slot.scannedBarcodes.map(extractFromEntry) : []),
+    ...(Array.isArray(slot.soldBarcodes) ? slot.soldBarcodes.map(extractFromEntry) : [])
+  ].filter(Boolean);
+  for (const raw of candidates) {
+    const p = parseLotteryBarcode(raw, customGames, effectiveJur);
+    if (p && p.isValid) {
+      if (p.jurisdiction === 'SC') continue;
+      if (/^\d{7}$/.test(String(p.packNumber || ''))) {
+        return String(p.packNumber);
+      }
+      continue;
+    }
+    const z = getZeroPaddedFullPackNumber(raw, customGames);
+    if (z) return z;
+  }
+  return '';
+}
+
+function extractGaGameNumberFromStr(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const delim = s.match(/^[^0-9]*(\d{3,5})[-_/\s.:]+\d{6,7}(?:[-_/\s.:]|$)/);
+  if (delim) return delim[1];
+  const digits = stripLeadingZeroPadding(s.replace(/[^0-9]/g, ''));
+  if (digits.length >= 14 && /^\d+$/.test(digits)) {
+    return digits.slice(0, 4);
+  }
+  return '';
+}
+
+export function extractRecordGameNumber(rec, customGames = [], jurisdiction = null) {
+  if (!rec) return '';
+  if (typeof rec === 'string') return extractGaGameNumberFromStr(rec);
+  if (typeof rec !== 'object') return '';
+  const directPrefix = String(rec.barcodePrefix || rec.gameCode || '').replace(/\D/g, '');
+  if (/^\d{3,5}$/.test(directPrefix)) return directPrefix;
+  const gNum = String(rec.gameNumber || '').replace(/\D/g, '');
+  if (/^\d{3,5}$/.test(gNum)) return gNum;
+  const gid = String(rec.gameId || '').trim();
+  const gidMatch = gid.match(/^(?:scel_|sc_?|g)?(\d{3,5})$/i);
+  if (gidMatch) return gidMatch[1];
+  if (gid) {
+    const cgList = Array.isArray(customGames) ? customGames : [];
+    const effJur = parseStrictJurisdictionCode(rec.jurisdiction || jurisdiction);
+    const catalog = [
+      ...cgList,
+      ...(effJur === 'SC' ? SCEL_GAMES : [...SAMPLE_GAMES, ...GA_SUPPLEMENTAL_GAMES])
+    ];
+    const found = catalog.find(g => g && String(g.id) === gid);
+    if (found && /^\d{3,5}$/.test(String(found.barcodePrefix || found.gameNumber || ''))) {
+      return String(found.barcodePrefix || found.gameNumber);
+    }
+  }
+  const firstScan = Array.isArray(rec.scannedBarcodes) && rec.scannedBarcodes[0]
+    ? (typeof rec.scannedBarcodes[0] === 'string' ? rec.scannedBarcodes[0] : (rec.scannedBarcodes[0].standardBarcode || rec.scannedBarcodes[0].barcode))
+    : null;
+  for (const bc of [rec.pendingEndShiftEffectiveBarcode, rec.pendingEndShiftBarcode, rec.standardBarcode, rec.originalBarcode, rec.displayBarcode, rec.barcode, firstScan]) {
+    const g = extractGaGameNumberFromStr(bc);
+    if (g) return g;
+  }
+  if (rec.gameName) {
+    const cleanTarget = String(rec.gameName).replace(/^\$\d+(?:\.\d+)?\s*/, '').trim().toLowerCase();
+    if (cleanTarget) {
+      const effJur = parseStrictJurisdictionCode(rec.jurisdiction || jurisdiction);
+      const catalog = effJur === 'SC' ? SCEL_GAMES : [...SAMPLE_GAMES, ...GA_SUPPLEMENTAL_GAMES];
+      const matches = catalog.filter(g => g && String(g.name || '').trim().toLowerCase() === cleanTarget && g.barcodePrefix);
+      if (matches.length === 1) return String(matches[0].barcodePrefix);
+    }
+  }
+  return '';
+}
+
+/**
+ * Extracts the canonical zero-padded Georgia physical pack identity (7-digit pack + gameNumber + jurisdiction),
+ * preserving incomplete unrecoverable 6-digit legacy identity separately so it never silently merges or blocks.
+ */
+export function extractGeorgiaCanonicalPackIdentity(input, customGames = []) {
+  const empty = {
+    jurisdiction: 'GA',
+    gameNumber: '',
+    gameId: '',
+    canonicalPack: '',
+    basePack: '',
+    checkDigit: '',
+    displayPack: '',
+    isComplete: false,
+    isLegacyIncomplete: false,
+    legacySixDigit: ''
+  };
+  if (!input) return empty;
+  if (typeof input === 'object' && parseStrictJurisdictionCode(input.jurisdiction) === 'SC') {
+    return { ...empty, jurisdiction: 'SC' };
+  }
+  const gameNumber = extractRecordGameNumber(input, customGames, 'GA');
+  const gameId = (typeof input === 'object' && input.gameId) ? String(input.gameId).trim() : '';
+  const pack7 = typeof input === 'string'
+    ? getZeroPaddedFullPackNumber(input, customGames)
+    : recoverSevenDigitPackFromSlot(input, customGames, 'GA');
+  if (pack7 && /^\d{7}$/.test(pack7)) {
+    return {
+      jurisdiction: 'GA',
+      gameNumber,
+      gameId,
+      canonicalPack: pack7,
+      basePack: pack7.slice(0, 6),
+      checkDigit: pack7.slice(6),
+      displayPack: pack7.slice(0, 6),
+      isComplete: true,
+      isLegacyIncomplete: false,
+      legacySixDigit: ''
+    };
+  }
+  const rawStr = typeof input === 'string'
+    ? input.trim()
+    : String(input.packNumber || input.pack || input.basePackNumber || input.canonicalPack || '').trim();
+  const cleanDigits = rawStr.replace(/[^0-9]/g, '');
+  const legacySix = /^\d{6}$/.test(cleanDigits) ? cleanDigits : '';
+  return {
+    jurisdiction: 'GA',
+    gameNumber,
+    gameId,
+    canonicalPack: legacySix || cleanDigits || rawStr,
+    basePack: legacySix,
+    checkDigit: '',
+    displayPack: legacySix || cleanDigits || rawStr,
+    isComplete: false,
+    isLegacyIncomplete: Boolean(legacySix),
+    legacySixDigit: legacySix
+  };
+}
+
+/**
+ * Same physical book? When both sides carry the full 7-digit book number they must match strictly (preserving leading zeros),
+ * so neighbouring books (0018902 / 0018903) stay separate. When options.strictLegacy is true, an incomplete 6-digit legacy
+ * record returns false rather than blocking a fully identified 7-digit pack.
+ */
+export function isPackNumberMatch(packA, packB, options = {}) {
   if (!packA || !packB) return false;
-  const fullA = getFullPackNumber(packA);
-  const fullB = getFullPackNumber(packB);
-  if (fullA && fullB) return fullA === fullB;
+  const zeroA = getZeroPaddedFullPackNumber(packA);
+  const zeroB = getZeroPaddedFullPackNumber(packB);
+  if (zeroA && zeroB) return zeroA === zeroB;
+  if (options && options.strictLegacy && (zeroA || zeroB)) return false;
+  const trimA = String(packA).trim();
+  const trimB = String(packB).trim();
+  if (trimA && trimA === trimB) return true;
   const normA = normalizePackNumber(packA);
   const normB = normalizePackNumber(packB);
   if (normA && normB && normA === normB) return true;
@@ -1686,6 +2206,61 @@ export function isPackNumberMatch(packA, packB) {
   const baseB = getBasePackNumber(packB);
   if (baseA && baseB && baseA === baseB) return true;
   return false;
+}
+
+/**
+ * Extracts the authoritative pack number from a parsed barcode result or raw scan without truncating
+ * zero-padded 7-digit GA pack identifiers down to 6 digits.
+ */
+export function extractAuthoritativePackNumber(parsed, rawBarcode = '', fallbackPack = '') {
+  if (parsed && parsed.jurisdiction === 'SC') {
+    return String(parsed.basePackNumber || parsed.packNumber || fallbackPack || '').trim();
+  }
+  const fromRaw = getZeroPaddedFullPackNumber(rawBarcode);
+  if (parsed && parsed.packNumber) {
+    const parsedZero = getZeroPaddedFullPackNumber(parsed.packNumber);
+    if (parsedZero) return parsedZero;
+    if (parsed.basePackNumber && parsed.checkDigit !== undefined && parsed.checkDigit !== null && /^\d$/.test(String(parsed.checkDigit))) {
+      const joined = getZeroPaddedFullPackNumber(`${parsed.basePackNumber}${parsed.checkDigit}`);
+      if (joined) return joined;
+    }
+    if (fromRaw) return fromRaw;
+    return String(parsed.packNumber).trim();
+  }
+  if (fromRaw) return fromRaw;
+  const fromFallback = getZeroPaddedFullPackNumber(fallbackPack);
+  if (fromFallback) return fromFallback;
+  return String(fallbackPack || '').trim();
+}
+
+/**
+ * Compares a stored slot/sold-out/in-stock record against a target pack (string or slot-like object),
+ * recovering 7-digit identity from scanned barcode history when available and preventing incomplete
+ * legacy 6-digit records from falsely blocking a distinct 7-digit pack.
+ */
+export function isStrictPackCollision(record, targetPackOrObj, customGames = [], jurisdiction = null) {
+  if (!record || !targetPackOrObj) return false;
+  const recJur = typeof record === 'object' ? parseStrictJurisdictionCode(record.jurisdiction) : null;
+  const tgtJur = typeof targetPackOrObj === 'object' ? parseStrictJurisdictionCode(targetPackOrObj.jurisdiction) : null;
+  if (recJur && tgtJur && recJur !== tgtJur) return false;
+  const explicitJur = parseStrictJurisdictionCode(jurisdiction);
+  if (explicitJur && ((recJur && recJur !== explicitJur) || (tgtJur && tgtJur !== explicitJur))) return false;
+  const effectiveJur = explicitJur || recJur || tgtJur || 'GA';
+  if (effectiveJur === 'SC') {
+    return matchSouthCarolinaPack(record, targetPackOrObj, customGames);
+  }
+  const idA = extractGeorgiaCanonicalPackIdentity(record, customGames);
+  const idB = extractGeorgiaCanonicalPackIdentity(targetPackOrObj, customGames);
+  if (!idA.canonicalPack || !idB.canonicalPack) return false;
+  // Rule C: Different games never conflict solely from matching pack digits
+  if (idA.gameNumber && idB.gameNumber && idA.gameNumber !== idB.gameNumber) return false;
+  if (idA.isComplete && idB.isComplete) {
+    return idA.canonicalPack === idB.canonicalPack;
+  }
+  // Rule E: Incomplete legacy 6-digit pack must never match or block a complete 7-digit pack
+  if (idA.isComplete !== idB.isComplete) return false;
+  // Both incomplete legacy records: compare zero-preserving digits exactly (never strip leading zeros)
+  return idA.canonicalPack === idB.canonicalPack;
 }
 
 /**
@@ -1697,9 +2272,81 @@ let activeBookDigits = 6;
 export function setActiveBookDigits(n) { activeBookDigits = Number(n) === 7 ? 7 : 6; }
 export function getActiveBookDigits() { return activeBookDigits; }
 
+export function formatGeorgiaPackNumber(packOrItem, fallback = '') {
+  if (!packOrItem) return fallback;
+  const fullSrc = (typeof packOrItem === 'object') ? (packOrItem.packNumber || packOrItem.pack || '') : packOrItem;
+  const full = getFullPackNumber(fullSrc);
+  if (full) return full.padStart(7, '0');
+  const raw = (typeof packOrItem === 'object')
+    ? (packOrItem.basePackNumber || packOrItem.packNumber || packOrItem.pack || '')
+    : packOrItem;
+  const s = String(raw || '').trim();
+  if (!s || s === '---' || s === '—') return s || fallback;
+  const gamePackMatch = s.match(/^\d{3,5}[-_/\s.:]+(\d{6})(?:\d)?(?:[-_/\s.:]|$)/);
+  if (gamePackMatch) return gamePackMatch[1];
+  const packCheckMatch = s.match(/^#?(\d{6})[-_/\s.:]+\d{1,2}$/);
+  if (packCheckMatch) return packCheckMatch[1];
+  return s;
+}
+
+export function extractGeorgiaPackNumber(parsed, rawBarcode = '', fallbackPack = '') {
+  return extractAuthoritativePackNumber(parsed, rawBarcode, fallbackPack);
+}
+
+export function matchGeorgiaPack(packA, packB, customGames = []) {
+  if (!packA || !packB) return false;
+  if (typeof packA === 'object' && parseStrictJurisdictionCode(packA.jurisdiction) === 'SC') return false;
+  if (typeof packB === 'object' && parseStrictJurisdictionCode(packB.jurisdiction) === 'SC') return false;
+  return isStrictPackCollision(packA, packB, customGames, 'GA');
+}
+
+export function parseGeorgiaLotteryBarcode(raw, customGames = []) {
+  const gaCustom = Array.isArray(customGames)
+    ? customGames.filter(g => !g || parseStrictJurisdictionCode(g.jurisdiction) !== 'SC')
+    : [];
+  const parsed = parseLotteryBarcodeCore(raw, gaCustom, 'GA', { strictEngine: true });
+  if (!parsed) {
+    return {
+      isValid: false,
+      jurisdiction: 'GA',
+      engine: 'GA',
+      isNonLotteryBarcode: true,
+      isRetailProduct: false,
+      error: 'Invalid or empty Georgia lottery barcode',
+      raw
+    };
+  }
+  if (parsed.wrongJurisdiction) {
+    return { ...parsed, engine: 'GA' };
+  }
+  const normalized = enrichAndNormalizeParsed(parsed, gaCustom, 'GA', { strictEngine: true });
+  return {
+    ...normalized,
+    engine: 'GA',
+    jurisdiction: normalized?.isValid ? 'GA' : (normalized?.jurisdiction || 'GA')
+  };
+}
+
+export const GEORGIA_LOTTERY_ENGINE = Object.freeze({
+  jurisdiction: 'GA',
+  name: 'Georgia Lottery',
+  bookDigits: 7,
+  catalog: SAMPLE_GAMES.filter(g => !SCEL_ONLY_GAME_NUMBERS.has(g.barcodePrefix)),
+  parseBarcode: parseGeorgiaLotteryBarcode,
+  findGame: findGeorgiaCatalogGameStrict,
+  formatPackNumber: formatGeorgiaPackNumber,
+  extractPackNumber: extractGeorgiaPackNumber,
+  getCanonicalIdentity: extractGeorgiaCanonicalPackIdentity,
+  matchPack: matchGeorgiaPack
+});
+
 export function formatDisplayPackNumber(packOrItem, fallback = '') {
   if (!packOrItem) return fallback;
-  if (activeBookDigits === 7) {
+  const itemJur = typeof packOrItem === 'object' ? parseStrictJurisdictionCode(packOrItem.jurisdiction) : null;
+  if (itemJur === 'SC') {
+    return formatSouthCarolinaPackNumber(packOrItem, fallback);
+  }
+  if (itemJur === 'GA' || activeBookDigits === 7) {
     const fullSrc = (typeof packOrItem === 'object') ? (packOrItem.packNumber || packOrItem.pack || '') : packOrItem;
     const full = getFullPackNumber(fullSrc);
     if (full) return full.padStart(7, '0');
@@ -1834,7 +2481,13 @@ export function loadState(targetStoreId = null) {
       }
 
       // Auto-sanitize and repair slots from original scannedBarcodes records
-      const targetStoreMeta = (getStoresList() || []).find(s => s.id === storeId || s.storeId === storeId) || DEFAULT_STORES.find(s => s.id === storeId);
+      const storesListForLoad = getStoresList() || [];
+      const targetStoreMeta = storesListForLoad.find(s => s.id === storeId || s.storeId === storeId) || DEFAULT_STORES.find(s => s.id === storeId);
+      const strictLoadedJur = resolveStrictStoreJurisdiction({
+        storeId,
+        explicitJurisdiction: targetStoreMeta?.lotteryJurisdiction || parsed.lotteryJurisdiction,
+        storesList: storesListForLoad
+      });
       const configuredTotal = Math.max(65, targetStoreMeta?.totalBoxes || 65);
       const targetTotal = Math.max(configuredTotal, parsed.totalSlots || configuredTotal);
       if (!Array.isArray(parsed.slots)) {
@@ -1873,6 +2526,31 @@ export function loadState(targetStoreId = null) {
 
       if (parsed.slots && Array.isArray(parsed.slots)) {
         parsed.slots.forEach(s => {
+          if (!s) return;
+          if (s.status === 'EMPTY' || (!s.packNumber && !s.needsActivation && s.status !== 'PENDING_ACTIVATION')) {
+            s.status = 'EMPTY';
+            s.packNumber = null;
+            s.basePackNumber = null;
+            s.packCombined = null;
+            s.pack = null;
+            s.gameId = null;
+            s.gameName = null;
+            s.price = null;
+            s.packSize = null;
+            s.startTicket = 0;
+            s.currentTicket = 0;
+            s.ticketsSold = 0;
+            s.isSoldOut = false;
+            s.needsActivation = false;
+            s.declaredOutThere = false;
+            s.scannedInEndShift = false;
+            delete s.endShiftResolution;
+            delete s.carriedOverSoldOut;
+            return;
+          }
+          if (s.status === 'SOLD_OUT' && s.packNumber) {
+            s.isSoldOut = true;
+          }
           if (parsed.shiftStatus === 'IN_PROGRESS' && s.scannedInEndShift) {
             s.scannedInEndShift = false;
           }
@@ -1886,43 +2564,48 @@ export function loadState(targetStoreId = null) {
           }
 
           // If packNumber was corrupted (e.g. into trailer digits "515284", "081068"), restore from scannedBarcodes
-          if (Array.isArray(s.scannedBarcodes) && s.scannedBarcodes.length > 0) {
+          if (strictLoadedJur.ok && Array.isArray(s.scannedBarcodes) && s.scannedBarcodes.length > 0) {
+            const loadJur = strictLoadedJur.jurisdiction;
             const firstValid = s.scannedBarcodes.find(b => {
-              const bStr = typeof b === 'string' ? b : b?.barcode;
-              const p = parseLotteryBarcode(bStr, parsed.customGames, parsed.lotteryJurisdiction || 'GA');
-              return p && p.isValid && p.packNumber;
+              const bStr = typeof b === 'string' ? b : (b?.rawBarcode || b?.originalBarcode || b?.displayBarcode || b?.barcode);
+              const p = loadJur === 'SC'
+                ? parseSouthCarolinaLotteryBarcode(bStr, parsed.customGames)
+                : parseLotteryBarcode(bStr, parsed.customGames, loadJur);
+              return p && p.isValid && p.packNumber && p.jurisdiction === loadJur;
             });
             if (firstValid) {
-              const bStr = typeof firstValid === 'string' ? firstValid : firstValid.barcode;
-              const p = parseLotteryBarcode(bStr, parsed.customGames, parsed.lotteryJurisdiction || 'GA');
-              if (p && p.isValid) {
-                if (!s.packNumber || !isPackNumberMatch(s.packNumber, p.packNumber)) {
-                  const accuratePack = p.packNumber || p.packCombined;
+              const bStr = typeof firstValid === 'string' ? firstValid : (firstValid.rawBarcode || firstValid.originalBarcode || firstValid.displayBarcode || firstValid.barcode);
+              const p = loadJur === 'SC'
+                ? parseSouthCarolinaLotteryBarcode(bStr, parsed.customGames)
+                : parseLotteryBarcode(bStr, parsed.customGames, loadJur);
+              if (p && p.isValid && p.jurisdiction === loadJur) {
+                const recoveredPack = loadJur === 'GA'
+                  ? (recoverSevenDigitPackFromSlot(s, parsed.customGames, loadJur) || p.packNumber)
+                  : p.packNumber;
+                if (!s.packNumber || !isPackNumberMatch(s.packNumber, recoveredPack, { strictLegacy: true })) {
+                  const accuratePack = recoveredPack || p.packCombined;
                   s.packNumber = accuratePack;
+                } else if (loadJur === 'GA' && getZeroPaddedFullPackNumber(recoveredPack) && !getZeroPaddedFullPackNumber(s.packNumber)) {
+                  s.packNumber = recoveredPack;
                 }
-                if ((s.startTicket === 0 || s.startTicket === null || s.startTicket === undefined) && p.ticketNumber !== null && p.ticketNumber !== undefined) {
+                if (((s.startTicket === null || s.startTicket === undefined) || (s.startTicket === 0 && !hasActiveSlotSalesProgress(s) && !(typeof s.currentTicket === 'number' && s.currentTicket > 0))) && p.ticketNumber !== null && p.ticketNumber !== undefined) {
                   s.startTicket = p.ticketNumber;
-                  s.currentTicket = p.ticketNumber;
+                  if (s.currentTicket === undefined || s.currentTicket === null || s.currentTicket === 0) {
+                    s.currentTicket = p.ticketNumber;
+                  }
                   if (!(s.packCumulativeSoldBase > 0) && !(s.packCumulativeSold > 0) && !(s.previousShiftSold > 0) && (s.packStartTicket === 0 || s.packStartTicket === null || s.packStartTicket === undefined)) {
                     s.packStartTicket = p.ticketNumber;
                   }
                 }
               }
-
-              // If active box has uninitialized startTicket while IN_PROGRESS, align them to avoid phantom sales
-              if (s.status === 'ACTIVE' && s.packNumber) {
-                if (parsed.shiftStatus === 'IN_PROGRESS' && (s.startTicket === undefined || s.startTicket === null || s.startTicket === 0) && typeof s.currentTicket === 'number' && s.currentTicket > 0) {
-                  s.startTicket = s.currentTicket;
-                }
-              }
             }
           }
 
-          // If active box has uninitialized or 0 startTicket while currentTicket > 0, align them to avoid phantom sales
+          // Only backfill genuinely uninitialized startTicket (never overwrite valid 0->24 sales progress on refresh)
+          if (shouldBackfillSlotStartTicket(s, parsed.shiftStatus || 'IN_PROGRESS')) {
+            s.startTicket = typeof s.currentTicket === 'number' ? s.currentTicket : 0;
+          }
           if (s.status === 'ACTIVE' && s.packNumber) {
-            if ((s.startTicket === undefined || s.startTicket === null || s.startTicket === 0) && typeof s.currentTicket === 'number' && s.currentTicket > 0) {
-              s.startTicket = s.currentTicket;
-            }
             if (
               s.startTicket > 0 &&
               (s.packStartTicket === undefined || s.packStartTicket === null || s.packStartTicket === 0) &&
@@ -1946,7 +2629,31 @@ export function loadState(targetStoreId = null) {
           }
         });
       }
+      const refreshJur = strictLoadedJur.ok ? strictLoadedJur.jurisdiction : 'GA';
+      const healStoredPackList = (list) => {
+        if (!Array.isArray(list)) return;
+        list.forEach(item => {
+          if (!item || typeof item !== 'object') return;
+          if (!item.jurisdiction && strictLoadedJur.ok) item.jurisdiction = refreshJur;
+          if (refreshJur === 'GA' && item.jurisdiction !== 'SC') {
+            const full7 = recoverSevenDigitPackFromSlot(item, parsed.customGames, 'GA');
+            if (full7 && (!item.packNumber || !/^\d{7}$/.test(String(item.packNumber).trim()))) {
+              item.packNumber = full7;
+              if (!item.basePackNumber) item.basePackNumber = full7.slice(0, 6);
+              if (!item.checkDigit) item.checkDigit = full7.slice(6);
+            }
+          }
+          if (!item.barcodePrefix) {
+            const gNum = extractRecordGameNumber(item, parsed.customGames, refreshJur);
+            if (gNum) item.barcodePrefix = gNum;
+          }
+        });
+      };
+      healStoredPackList(parsed.inStockInventory);
+      healStoredPackList(parsed.inventory);
+
       if (parsed.partialTakeOuts && Array.isArray(parsed.partialTakeOuts)) {
+        healStoredPackList(parsed.partialTakeOuts);
         const stillRemoved = [];
         if (!Array.isArray(parsed.inStockInventory)) parsed.inStockInventory = [];
         parsed.partialTakeOuts.forEach(pto => {
@@ -1954,12 +2661,20 @@ export function loadState(targetStoreId = null) {
             pto.packNumber = String(pto.packNumber).trim();
           }
           if (pto.reason === 'Returned' || pto.status === 'RETURNED') {
-            if (!parsed.inStockInventory.some(p => String(p.packNumber) === String(pto.packNumber))) {
+            const ptoJur = pto.jurisdiction || refreshJur;
+            if (!parsed.inStockInventory.some(p => isStrictPackCollision(p, pto, parsed.customGames, ptoJur))) {
+              const gNum = extractRecordGameNumber(pto, parsed.customGames, ptoJur);
               parsed.inStockInventory.unshift({
                 id: pto.id || ('stock_' + Date.now()),
                 packNumber: String(pto.packNumber),
+                basePackNumber: pto.basePackNumber || formatDisplayPackNumber(pto.packNumber),
+                packCombined: pto.packCombined || String(pto.packNumber),
+                checkDigit: pto.checkDigit || null,
+                barcodePrefix: pto.barcodePrefix || gNum || '',
+                gameId: pto.gameId || (gNum ? (ptoJur === 'SC' ? `sc${gNum}` : `g${gNum}`) : null),
+                jurisdiction: ptoJur,
                 gameName: pto.gameName || 'Scratch Game',
-                gameNumber: pto.gameCode || pto.gameId ? `Game ${pto.gameCode || pto.gameId}` : 'Game 1401',
+                gameNumber: gNum ? `Game ${gNum}` : (pto.gameCode || pto.gameId ? `Game ${pto.gameCode || pto.gameId}` : ''),
                 price: pto.price || 1,
                 packSize: `${pto.packSize || 100} tickets`,
                 packSizeNum: pto.packSize || 100,
@@ -1980,6 +2695,7 @@ export function loadState(targetStoreId = null) {
         parsed.partialTakeOuts = stillRemoved;
       }
       if (parsed.soldOutThisShift && Array.isArray(parsed.soldOutThisShift)) {
+        healStoredPackList(parsed.soldOutThisShift);
         parsed.soldOutThisShift.forEach(so => {
           if (so.packNumber) {
             so.packNumber = String(so.packNumber).trim();
@@ -2006,7 +2722,7 @@ export function loadState(targetStoreId = null) {
         if (parsed.cashierName === 'master') parsed.cashierName = 'Platform Administrator';
       }
 
-      parsed.lotteryJurisdiction = normalizeLotteryJurisdiction(targetStoreMeta?.lotteryJurisdiction || parsed.lotteryJurisdiction);
+      parsed.lotteryJurisdiction = strictLoadedJur.ok ? strictLoadedJur.jurisdiction : null;
 
       return parsed;
     }
@@ -2018,20 +2734,22 @@ export function loadState(targetStoreId = null) {
   const stores = getStoresList();
   const cleanId = String(storeId).replace(/^store_/, '').replace(/[^a-zA-Z0-9_]/g, '_');
   const dispName = cleanId.charAt(0).toUpperCase() + cleanId.slice(1);
-  const storeMeta = stores.find(st => st.id === storeId) || {
+  const storeMeta = stores.find(st => st.id === storeId || st.storeId === storeId) || {
     id: storeId,
-    name: (storeId === 'store_amigo') ? 'AMIGO FOOD MART' : `${dispName.toUpperCase()} STORE`,
-    address: (storeId === 'store_amigo') ? '2300 MOODY RD WARNER ROBINS, GA, 31088' : `${dispName} Location`,
-    retailerNumber: (storeId === 'store_amigo') ? 'GA-89412' : `GA-${Math.floor(10000 + Math.random() * 90000)}`,
+    name: (storeId === 'store_amigo') ? 'AMIGO FOOD MART' : (storeId === 'store_anish' ? 'ANISH STORE' : `${dispName.toUpperCase()} STORE`),
+    address: (storeId === 'store_amigo') ? '2300 MOODY RD WARNER ROBINS, GA, 31088' : (storeId === 'store_anish' ? 'South Carolina, USA' : `${dispName} Location`),
+    retailerNumber: (storeId === 'store_amigo') ? 'GA-89412' : (storeId === 'store_anish' ? 'SC-ANISH01' : ''),
     phone: (storeId === 'store_amigo') ? '(478) 923-4567' : '(555) 000-0000',
     totalBoxes: 65,
-    status: 'ACTIVE'
+    status: 'ACTIVE',
+    lotteryJurisdiction: resolveStrictStoreJurisdiction({ storeId, storesList: stores }).jurisdiction
   };
   const fresh = getCleanEmptyState({
     storeId: storeId,
     storeName: storeMeta.name,
     storeAddress: storeMeta.address,
     retailerNumber: storeMeta.retailerNumber,
+    lotteryJurisdiction: storeMeta.lotteryJurisdiction || null,
     totalSlots: storeMeta.totalBoxes || 65
   });
   fresh.storeId = storeId;
@@ -2103,9 +2821,14 @@ export function getCleanEmptyState(existingState = null) {
 
   const cleanId = String(storeId).replace(/^store_/, '').replace(/[^a-zA-Z0-9_]/g, '_');
   const dispName = cleanId.charAt(0).toUpperCase() + cleanId.slice(1);
-  const storeName = existingState?.storeName || ((storeId === 'store_amigo') ? 'AMIGO FOOD MART' : `${dispName.toUpperCase()} STORE`);
-  const storeAddress = existingState?.storeAddress || ((storeId === 'store_amigo') ? '2300 MOODY RD WARNER ROBINS, GA, 31088' : `${dispName} Location`);
-  const retailerNumber = existingState?.retailerNumber || ((storeId === 'store_amigo') ? 'GA-89412' : `GA-${Math.floor(10000 + Math.random() * 90000)}`);
+  const strictCleanJur = resolveStrictStoreJurisdiction({
+    storeId,
+    explicitJurisdiction: existingState?.lotteryJurisdiction || storeMeta?.lotteryJurisdiction,
+    storesList: getStoresList() || []
+  });
+  const storeName = existingState?.storeName || ((storeId === 'store_amigo') ? 'AMIGO FOOD MART' : (storeId === 'store_anish' ? 'ANISH STORE' : `${dispName.toUpperCase()} STORE`));
+  const storeAddress = existingState?.storeAddress || ((storeId === 'store_amigo') ? '2300 MOODY RD WARNER ROBINS, GA, 31088' : (storeId === 'store_anish' ? 'South Carolina, USA' : `${dispName} Location`));
+  const retailerNumber = existingState?.retailerNumber || ((storeId === 'store_amigo') ? 'GA-89412' : (storeId === 'store_anish' ? 'SC-ANISH01' : ''));
   const registerName = existingState?.registerName || 'Register 1';
   const cashierName = existingState?.cashierName || 'master';
   const settings = existingState?.settings ? { ...existingState.settings } : {
@@ -2126,7 +2849,7 @@ export function getCleanEmptyState(existingState = null) {
     storeName,
     storeAddress,
     retailerNumber,
-    lotteryJurisdiction: normalizeLotteryJurisdiction(existingState?.lotteryJurisdiction),
+    lotteryJurisdiction: strictCleanJur.ok ? strictCleanJur.jurisdiction : null,
     registerName,
     shiftNumber: 1,
     cashierName,

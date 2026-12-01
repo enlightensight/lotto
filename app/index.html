@@ -2522,7 +2522,7 @@
               </div>
             </div>
             <div class="sc-card-row">
-              <span class="sc-row-lbl" id="scCardEmailLabel">Email to amigofoodmart2300@gmail.com</span>
+              <span class="sc-row-lbl" id="scCardEmailLabel">Email to store manager</span>
               <div class="sc-row-val">
                 <span class="sc-badge-sent">Sent</span>
               </div>
@@ -3322,11 +3322,11 @@
                 <span class="dr-stat-sub" id="drStatSoldOutSub">Box 16</span>
               </div>
 
-              <!-- ACTIVATED Stat Box (Matching Image 1) -->
+              <!-- ACTIVATED Stat Box -->
               <div class="dr-stat-box">
                 <span class="dr-stat-lbl">ACTIVATED</span>
-                <strong class="dr-stat-val" id="drStatActivatedCount">2</strong>
-                <span class="dr-stat-sub" id="drStatActivatedSub">EFT $600.00 · invoice in 21 days</span>
+                <strong class="dr-stat-val" id="drStatActivatedCount">0</strong>
+                <span class="dr-stat-sub" id="drStatActivatedSub">No activations today</span>
               </div>
 
               <div class="dr-analytics-divider"></div>
@@ -3685,11 +3685,7 @@
           <!-- Sub-header Toolbar: Date Pills (Left) & Actions (Right) -->
           <div class="daily-report-toolbar">
             <div class="daily-date-pills" id="dailyDatePillsRow">
-              <button type="button" class="btn-daily-pill" data-date="Today">Today</button>
-              <button type="button" class="btn-daily-pill active" data-date="Oct 17">Oct 17</button>
-              <button type="button" class="btn-daily-pill" data-date="Oct 16">Oct 16</button>
-              <button type="button" class="btn-daily-pill" data-date="Oct 15">Oct 15</button>
-              <button type="button" class="btn-daily-pill" data-date="Oct 14">Oct 14</button>
+              <button type="button" class="btn-daily-pill active" data-date="Today">Today</button>
             </div>
             <div class="daily-report-actions">
               <button type="button" class="btn-daily-action btn-daily-print" id="btnDailyRepPrint"
@@ -3718,20 +3714,20 @@
           <div class="daily-kpi-grid">
             <!-- Card 1: Ticket sales (Mint green) -->
             <div class="daily-kpi-card daily-kpi-card-mint" id="kpiDailySalesCard">
-              <div class="daily-kpi-label" id="kpiDailySalesLabel">Ticket sales &middot; Oct 17</div>
-              <div class="daily-kpi-value" id="kpiDailySalesVal">$2,685.00</div>
+              <div class="daily-kpi-label" id="kpiDailySalesLabel">Ticket sales &middot; Today</div>
+              <div class="daily-kpi-value" id="kpiDailySalesVal">$0.00</div>
               <div class="daily-kpi-sub" id="kpiDailySalesSub">sum of closed shifts</div>
             </div>
             <!-- Card 2: Tickets sold (White) -->
             <div class="daily-kpi-card" id="kpiDailyTicketsCard">
               <div class="daily-kpi-label">Tickets sold</div>
-              <div class="daily-kpi-value" id="kpiDailyTicketsVal">449</div>
+              <div class="daily-kpi-value" id="kpiDailyTicketsVal">0</div>
               <div class="daily-kpi-sub">across all shifts</div>
             </div>
             <!-- Card 3: Closed shifts (White) -->
             <div class="daily-kpi-card" id="kpiDailyShiftsCard">
               <div class="daily-kpi-label">Closed shifts</div>
-              <div class="daily-kpi-value" id="kpiDailyShiftsVal">2</div>
+              <div class="daily-kpi-value" id="kpiDailyShiftsVal">0</div>
               <div class="daily-kpi-sub">all shifts closed</div>
             </div>
           </div>
@@ -3739,7 +3735,7 @@
           <!-- Main Shifts on Selected Date Card -->
           <div class="daily-shifts-card">
             <div class="daily-shifts-header">
-              <h2 class="daily-shifts-title" id="dailyShiftsCardTitle">Shifts on Oct 17</h2>
+              <h2 class="daily-shifts-title" id="dailyShiftsCardTitle">Shifts on Today</h2>
             </div>
             <div class="rpt-table-wrap">
               <table class="daily-shifts-table" aria-label="Shifts on selected date">
@@ -3761,8 +3757,8 @@
                     <td style="font-weight: 700;">Day total</td>
                     <td></td>
                     <td></td>
-                    <td style="text-align: right; font-weight: 700;" id="dailyFootTickets">449</td>
-                    <td style="text-align: right; font-weight: 700; color: #16a34a;" id="dailyFootSales">$2,685.00</td>
+                    <td style="text-align: right; font-weight: 700;" id="dailyFootTickets">0</td>
+                    <td style="text-align: right; font-weight: 700; color: #16a34a;" id="dailyFootSales">$0.00</td>
                     <td></td>
                   </tr>
                 </tfoot>
@@ -4034,7 +4030,7 @@
             <input type="checkbox" id="toggleBeepScan" checked>
           </div>
           <div id="paneSettingsPrinting">
-            <input type="email" id="setPrintingEmail" value="amigofoodmart2300@gmail.com">
+            <input type="email" id="setPrintingEmail" value="" placeholder="manager@store.com">
             <select id="setReportPrinter">
               <option value="receipt_80">Receipt</option>
             </select>
@@ -4042,15 +4038,15 @@
             <input type="checkbox" id="toggleShowEmptyBoxesReport">
           </div>
           <button type="button" id="btnSettingsSaveAll">Save changes</button>
-          <input type="text" id="setStoreAddress" value="2300 Moody Rd, Warner Robins, GA 31088">
+          <input type="text" id="setStoreAddress" value="">
           <input type="text" id="setRetailerNumber" value="[YOUR RETAILER #]">
           <input type="text" id="setRegisterName" value="Register 1">
-          <input type="text" id="setStoreID" value="AFM-0412">
+          <input type="text" id="setStoreID" value="">
           <select id="setDayEndsAt">
             <option value="midnight">Midnight</option>
           </select>
           <input type="text" id="setCurrency" value="US dollar ($) · 2 decimals">
-          <input type="email" id="setReportEmail" value="amigofoodmart2300@gmail.com">
+          <input type="email" id="setReportEmail" value="" placeholder="manager@store.com">
           <tbody id="settingsGamesTableBody"></tbody>
           <tbody id="settingsPeopleTableBody"></tbody>
         </div>
@@ -5936,9 +5932,10 @@
       <div id="esrUnscannedActions" style="display: flex; flex-direction: column; gap: 10px;">
         <div style="font-size: 0.82rem; color: #64748b; margin-bottom: 2px;">Choose an explicit disposition for this unscanned box:</div>
         <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+          <button type="button" id="btnEsrActivatePack" class="btn" style="display: none; flex: 1; min-width: 140px; background: #2563eb; color: #fff; border: none; padding: 10px 14px; border-radius: 8px; font-weight: 700; cursor: pointer;">⚡ Activate Pack</button>
           <button type="button" id="btnEsrMarkSoldOut" class="btn" style="flex: 1; min-width: 130px; background: #ef4444; color: #fff; border: none; padding: 10px 14px; border-radius: 8px; font-weight: 700; cursor: pointer;">🚨 Mark Sold Out</button>
           <button type="button" id="btnEsrReturnSafe" class="btn" style="flex: 1; min-width: 130px; background: #2563eb; color: #fff; border: none; padding: 10px 14px; border-radius: 8px; font-weight: 700; cursor: pointer;">↩️ Return to Safe</button>
-          <button type="button" id="btnEsrDeclareOutThere" class="btn" style="flex: 1; min-width: 150px; background: #f59e0b; color: #fff; border: none; padding: 10px 14px; border-radius: 8px; font-weight: 700; cursor: pointer;">🏷️ Declare Out There</button>
+          <button type="button" id="btnEsrDeclareOutThere" class="btn" title="Keep box active at current ticket position into Next Shift" style="flex: 1; min-width: 150px; background: #f59e0b; color: #fff; border: none; padding: 10px 14px; border-radius: 8px; font-weight: 700; cursor: pointer;">⏩ Carry Forward / Unchanged</button>
         </div>
         <div style="display: flex; justify-content: flex-end; margin-top: 6px;">
           <button type="button" id="btnEsrCloseNoAction" class="btn-check-cancel" style="padding: 8px 18px;">No Action / Close</button>
@@ -6936,6 +6933,16 @@
               </button>
             </div>
           </div>
+        </div>
+
+        <!-- Opening Ticket Position Row (End Shift replacement packs preserve actual open pos) -->
+        <div class="setbox-input-row" id="setBoxOpenTicketRow" style="display: none; margin-top: -4px;">
+          <span class="setbox-input-label" style="font-size: 0.72rem; color: #475569;">OPEN #</span>
+          <div class="setbox-input-wrap" style="border-color: #cbd5e1; max-width: 150px;">
+            <input type="number" id="setBoxOpenTicketInput" class="setbox-number-input" min="0" max="500"
+              placeholder="e.g. 000" autocomplete="off" style="font-size: 1.05rem;">
+          </div>
+          <span id="setBoxOpenTicketHint" style="font-size: 0.76rem; color: #64748b;">Opening ticket # for this shift</span>
         </div>
 
         <!-- State 1B: Inline Conflict Resolution Card (3 Options) -->
@@ -8894,8 +8901,8 @@
       <div class="cr-body">
         <div class="cr-field cr-field-full">
           <label class="cr-label" for="drEmailRecipientInput">Manager email address (To)</label>
-          <input type="email" id="drEmailRecipientInput" class="cr-input" value="amigofoodmart2300@gmail.com"
-            placeholder="amigofoodmart2300@gmail.com">
+          <input type="email" id="drEmailRecipientInput" class="cr-input" value=""
+            placeholder="manager@store.com">
         </div>
 
         <div class="cr-calc-banner" id="drEmailPreviewBanner"
@@ -9205,7 +9212,7 @@
               <rect width="20" height="16" x="2" y="4" rx="2" />
               <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
             </svg>
-            <span id="modalShiftRepEmail">amigofoodmart2300@gmail.com</span>
+            <span id="modalShiftRepEmail">Store report email</span>
             <span class="badge-status-sent">Sent</span>
           </div>
           <button type="button" class="btn-shift-rep-tool" id="btnModalShiftRepDownloadPdf" title="Download PDF">

@@ -22,8 +22,10 @@ export function enterPos(data, fallbackEmail = '') {
     role: user.role || (isAdmin ? 'SUPER_ADMIN' : 'Owner'),
     adminToken: isAdmin ? token : '',
     storeToken: isAdmin ? '' : token,
-    lotteryJurisdiction: data.lotteryJurisdiction || user.lotteryJurisdiction || '',
+    lotteryJurisdiction: data.lotteryJurisdiction ?? user.lotteryJurisdiction ?? null,
     lotteryFormat: data.lotteryFormat || null,
+    jurisdictionConfigured: data.jurisdictionConfigured !== false,
+    jurisdictionError: data.jurisdictionError || null,
     ...statuses,
     loginAt: new Date().toISOString()
   });

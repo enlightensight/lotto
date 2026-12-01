@@ -5,7 +5,12 @@
 
 import assert from 'assert';
 import http from 'http';
-import { normalizeLotteryJurisdiction, resolveJurisdictionUpdate } from '../src/scel.js';
+import {
+  normalizeLotteryJurisdiction,
+  resolveJurisdictionUpdate,
+  parseStrictJurisdictionCode,
+  resolveStrictStoreJurisdiction
+} from '../src/scel.js';
 import { DEFAULT_STORES, getStoreJurisdiction } from '../src/data.js';
 
 let passed = 0;
@@ -82,10 +87,14 @@ it('1.2: Undefined jurisdiction resolves to GA', () => {
   assert.strictEqual(normalizeLotteryJurisdiction(undefined), 'GA');
 });
 
-it('1.3: Default stores in DEFAULT_STORES all have lotteryJurisdiction = GA', () => {
+it('1.3: Default stores map Amigo to GA, Anish to SC, and every store explicitly', () => {
   assert.ok(Array.isArray(DEFAULT_STORES) && DEFAULT_STORES.length > 0);
+  const amigo = DEFAULT_STORES.find(s => s.id === 'store_amigo');
+  const anish = DEFAULT_STORES.find(s => s.id === 'store_anish');
+  assert.strictEqual(amigo?.lotteryJurisdiction, 'GA', 'store_amigo must default to GA');
+  assert.strictEqual(anish?.lotteryJurisdiction, 'SC', 'store_anish must default to SC');
   DEFAULT_STORES.forEach(s => {
-    assert.strictEqual(s.lotteryJurisdiction, 'GA', `Store ${s.id} must default to GA`);
+    assert.ok(s.lotteryJurisdiction === 'GA' || s.lotteryJurisdiction === 'SC', `Store ${s.id} must have valid GA or SC jurisdiction`);
   });
 });
 
@@ -304,6 +313,41 @@ it('7.6: Invalid explicit value cannot overwrite an existing valid SC or GA juri
 it('7.7: New store + explicit SC = creates with SC', () => {
   const result = resolveJurisdictionUpdate(null, 'SC', true);
   assert.strictEqual(result, 'SC', 'New store with explicit SC must be created with SC');
+});
+
+// ----------------------------------------------------------------------------
+// Test Group 8: Strict Authenticated Store Resolution (No Silent GA Fallback)
+// ----------------------------------------------------------------------------
+console.log('\n--- Test Group 8: Strict Store Resolution ---');
+
+it('8.1: Authoritative mappings: store_anish -> SC (6 digits), store_amigo -> GA (7 digits)', () => {
+  const anish = resolveStrictStoreJurisdiction({ storeId: 'store_anish', explicitJurisdiction: 'GA', storesList: DEFAULT_STORES });
+  assert.strictEqual(anish.ok, true);
+  assert.strictEqual(anish.jurisdiction, 'SC');
+  assert.strictEqual(anish.bookDigits, 6);
+
+  const amigo = resolveStrictStoreJurisdiction({ storeId: 'store_amigo', explicitJurisdiction: 'SC', storesList: DEFAULT_STORES });
+  assert.strictEqual(amigo.ok, true);
+  assert.strictEqual(amigo.jurisdiction, 'GA');
+  assert.strictEqual(amigo.bookDigits, 7);
+});
+
+it('8.2: Missing or invalid jurisdiction NEVER silently defaults to GA', () => {
+  assert.strictEqual(parseStrictJurisdictionCode(undefined), null);
+  assert.strictEqual(parseStrictJurisdictionCode(null), null);
+  assert.strictEqual(parseStrictJurisdictionCode(''), null);
+  assert.strictEqual(parseStrictJurisdictionCode('TX'), null);
+
+  const unknown = resolveStrictStoreJurisdiction({ storeId: 'store_unknown_99', explicitJurisdiction: null, storesList: DEFAULT_STORES });
+  assert.strictEqual(unknown.ok, false);
+  assert.strictEqual(unknown.jurisdiction, null);
+  assert.strictEqual(unknown.code, 'STORE_JURISDICTION_UNCONFIGURED');
+});
+
+it('8.3: getStoreJurisdiction returns SC for store_anish, GA for store_amigo, null for unknown unconfigured store', () => {
+  assert.strictEqual(getStoreJurisdiction('store_anish'), 'SC');
+  assert.strictEqual(getStoreJurisdiction('store_amigo'), 'GA');
+  assert.strictEqual(getStoreJurisdiction('store_unmapped_xyz'), null);
 });
 
 // ----------------------------------------------------------------------------
